@@ -7,7 +7,7 @@ name = "hermes-mpm"
 version = "1.0.0"
 description = "Multi-agent profile management (MPM) plugin for Hermes Agent — tiered routing, parallel orchestrator, intent fast-paths."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.13"
 authors = [{ name = "hermes-mpm" }]
 dependencies = ["PyYAML>=6.0"]
 
@@ -30,6 +30,7 @@ hermes_mpm = [
 [tool.ruff]
 line-length = 100
 src = ["src"]
+target-version = "py313"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B"]
