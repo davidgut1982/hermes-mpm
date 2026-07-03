@@ -93,11 +93,13 @@ ORCHESTRATE_SCHEMA: Dict[str, Any] = {
     # or the model sees an empty schema and refuses to call the tool.
     "name": TOOL_NAME,
     "description": (
-        "Fan out 2+ INDEPENDENT subtasks to agent profiles IN PARALLEL via one "
-        "batched delegate_task call. Use this instead of looping delegate_task — "
-        "batching lets the native ThreadPoolExecutor run all subtasks concurrently "
-        "so total elapsed ≈ max(child_time) not sum(child_times). "
-        "Call ONCE with all subtasks in the array; do not call per subtask."
+        "Delegate work to a specialist agent (archetype). Use this for ANY substantive task"
+        " -- research, code, ops, KB lookups, web search, files, mail, calendar, debugging"
+        " -- instead of doing it inline. Each subtask names a `profile`: the specialist"
+        " whose system prompt + tools are loaded for that child. Supply ONE subtask to"
+        " delegate a single specialist task, or 2+ INDEPENDENT subtasks to run them in"
+        " parallel (native ThreadPoolExecutor; total elapsed = about max(child_time))."
+        " Always pick the closest profile from the enum."
     ),
     "parameters": {
         "type": "object",
@@ -109,15 +111,26 @@ ORCHESTRATE_SCHEMA: Dict[str, Any] = {
             "subtasks": {
                 "type": "array",
                 "description": (
-                    "Subtasks to run IN PARALLEL. Each runs as its own child agent "
-                    "under the given profile. Supply 2+ to get fan-out."
+                    "One or more subtasks. A single subtask delegates to one specialist;"
+                    " 2+ INDEPENDENT subtasks fan out in parallel. Do not split one"
+                    " coherent task into fake parallel pieces."
                 ),
                 "items": {
                     "type": "object",
                     "properties": {
                         "profile": {
                             "type": "string",
-                            "description": "Agent archetype to run this subtask (e.g. 'ops').",
+                            "description": (
+                                "The specialist archetype for this subtask. Pick the closest:"
+                                " engineer=code/implement/refactor; debugger=diagnose"
+                                " failures/tracebacks; search=web/news/current/arxiv;"
+                                " kb=our knowledge base/notes/lore; ops=services/cluster/deploy;"
+                                " homelab=proxmox/prometheus; files=file ops/OCR;"
+                                " documents=document extraction; mail=email;"
+                                " calendar=scheduling; memory=recall;"
+                                " version-control=git/PRs; mcp-builder=build MCP servers;"
+                                " weather; receipts; dealfinder."
+                            ),
                         },
                         "goal": {
                             "type": "string",
@@ -138,6 +151,23 @@ ORCHESTRATE_SCHEMA: Dict[str, Any] = {
         "additionalProperties": False,
     },
 }
+
+
+# Populate the profile enum from the live archetype list so the model only
+# sees valid specialist names. Best-effort: a profiles-load failure must not
+# break plugin import (fall back to a free-form string field).
+try:
+    _archetype_names = profiles.list_archetypes()
+    if _archetype_names:
+        ORCHESTRATE_SCHEMA["parameters"]["properties"]["subtasks"]["items"][
+            "properties"
+        ]["profile"]["enum"] = _archetype_names
+        logger.debug(
+            "hermes_mpm.orchestrator: populated profile enum with %d archetypes",
+            len(_archetype_names),
+        )
+except Exception as exc:  # noqa: BLE001 - never let schema enrichment break import
+    logger.debug("hermes_mpm.orchestrator: profile enum population failed: %s", exc)
 
 
 def set_ctx(ctx) -> None:

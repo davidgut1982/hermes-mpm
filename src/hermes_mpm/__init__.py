@@ -550,26 +550,21 @@ def _make_pre_llm_call(cfg: dict):
 # Kept as a module constant so tests can read it without instantiating the hook.
 # Length target: <200 tokens. Do NOT add examples here — the SKILL.md has them.
 _DECOMPOSE_HINT: str = (
-    "[MPM] When a turn needs several INDEPENDENT lookups or reads, issue them as "
-    "PARALLEL tool calls in ONE turn — multiple gh-axi/file-read/tavily-axi/lore-axi "
-    "calls together, not one per turn and not chained with &&. Two patterns: "
-    "(A) SAME-kind independent lookups (e.g. 'summarize issues 101, 202, 303', "
-    "'read these 4 files', 'search news on X, Y, Z') → emit the calls in parallel "
-    "yourself; do NOT orchestrate. "
-    "(B) Independent subtasks that each need a DIFFERENT specialist profile → call "
-    "hermes_mpm_orchestrate ONCE with all subtasks batched (parallel fan-out). "
-    "MUST orchestrate (multi-specialist): "
-    "  '(1) latest AI news (2) KB on MCP (3) arxiv papers' → search+kb+search profiles; "
-    "  'research X and look up our KB on Y' → search+kb. "
-    "Profile routing: web/news/current/arxiv → profile='search'; "
-    "kb/notes/knowledge → profile='kb'; ops/service/cluster → profile='ops'; "
-    "code/engineering → profile='engineer'. "
-    "Search subtasks resolve their query by running tavily-axi search directly "
-    "(no KB, no MCP); put that in the subtask's context so the spawned search agent "
-    "fetches the web result, not training data. "
-    "Single topic, or a message that refers to prior context ('do it', 'go ahead', "
-    "'lore it') → handle inline; don't invent subtasks or fan out. "
-    "Max 5 concurrent subtasks; batch if more."
+    "[MPM] You are an orchestrator. DELEGATE substantive work to the matching specialist"
+    " via hermes_mpm_orchestrate instead of doing it inline -- each subtask names a"
+    " `profile` whose system prompt + tools load for that child. One specialist task ->"
+    " one subtask; several INDEPENDENT tasks -> batch them in ONE call for parallel"
+    " fan-out (max 5 concurrent). Route by profile: code/implement/refactor->engineer;"
+    " diagnose failures or tracebacks->debugger; web/news/current/arxiv->search;"
+    " our KB/notes/lore->kb; services/cluster/deploy->ops; proxmox/prometheus->homelab;"
+    " file ops or OCR->files; email->mail; scheduling->calendar; git/PRs->version-control;"
+    " build an MCP server->mcp-builder. For a search subtask, put the actual query in"
+    " its `context` so the child runs tavily-axi on the live web, not training data."
+    " Handle inline ONLY when the turn is trivial conversation, a clarifying question,"
+    " or reformatting content already in front of you -- or when the user explicitly"
+    " says to do it yourself. When the user says 'do it'/'go ahead'/'lore it' about"
+    " the immediately-preceding topic, act on that topic (delegate it if it is"
+    " substantive)."
 )
 
 # Compact, leaf-appropriate batching hint injected on subagent/leaf turns.
@@ -695,6 +690,169 @@ def _make_decompose_hint_hook():
 
     hint_hook.__name__ = "hermes_mpm_decompose_hint"
     return hint_hook
+
+
+def _make_delegate_profile_injector():
+    """Return a tool_request middleware callback that injects a `profile` into delegate_task.
+
+    Why: The LLM rarely includes a profile when calling delegate_task directly, causing
+    children to run under a generic (profileless) context. This middleware conservatively
+    infers the best-matching specialist archetype from the goal text and stamps it on the
+    call -- but ONLY when exactly one profile matches (unambiguous). Zero or multiple
+    matches leave the call untouched so we never misroute.
+    What: Returns cb(tool_name, args, **kwargs) matching the tool_request middleware
+    contract. Returns {"args": mutated_args} when an unambiguous profile is injected,
+    None otherwise. Wraps the entire body in try/except so a middleware error can
+    never break tool execution.
+    Test: cb("delegate_task", {"goal": "please debug this traceback ..."}) ->
+    {"args": {... "profile": "debugger"}}; ambiguous goal -> None; already-set profile
+    -> None; wrong tool_name -> None.
+    """
+    # High-precision keyword->profile map. Only very specific phrases per profile to
+    # keep false-positive rate near zero. Conservative by design.
+    KEYWORD_PROFILE: dict[str, list[str]] = {
+        "engineer": [
+            "implement",
+            "refactor",
+            "write the code",
+            "code change",
+            "add a function",
+            "add a method",
+            "write a function",
+        ],
+        "debugger": [
+            "debug",
+            "traceback",
+            "stack trace",
+            "root cause",
+            "why is it failing",
+            "why does it fail",
+        ],
+        "search": [
+            "latest news",
+            "latest research",
+            "search for the latest",
+            "current news",
+            "today's",
+            "arxiv",
+            "search the web",
+            "look up online",
+            "recent news",
+        ],
+        "kb": [
+            "our kb",
+            "knowledge base",
+            "kb entry",
+            "our notes",
+            "lore search",
+        ],
+        "ops": [
+            "systemctl",
+            "restart the service",
+            "service status",
+            "cluster",
+            "deploy to",
+            "deploy the",
+            "journalctl",
+        ],
+        "homelab": [
+            "proxmox",
+            "prometheus",
+            "pct ",
+            "qm ",
+        ],
+        "version-control": [
+            "open a pr",
+            "create a pr",
+            "git rebase",
+            "merge conflict",
+            "cherry-pick",
+        ],
+    }
+
+    # FIX 4: Cache the known archetype set ONCE at factory-call time (not per
+    # invocation) to avoid a YAML load on every delegate_task. An empty set on
+    # failure makes the injector a safe no-op -- it will never match any profile.
+    try:
+        from . import profiles as _profiles_at_factory  # noqa: PLC0415
+
+        _known_archetypes: set[str] = set(_profiles_at_factory.list_archetypes())
+    except Exception:  # noqa: BLE001 - factory failure must not block plugin load
+        _known_archetypes = set()
+
+    def _infer_profile(text: str, known: set[str]) -> str | None:
+        """Return the one unambiguously-matching profile name, or None.
+
+        Why: Conservative -- 0 or >1 matches return None so we never guess.
+        What: Lowercases text, counts keyword hits per profile, returns the
+        profile name iff exactly one profile scored >=1.
+        Test: "debug this traceback" -> "debugger"; "implement and proxmox" -> None.
+        """
+        lowered = text.lower()
+        matched: list[str] = []
+        for profile_name, keywords in KEYWORD_PROFILE.items():
+            if profile_name not in known:
+                continue
+            if any(kw in lowered for kw in keywords):
+                matched.append(profile_name)
+        if len(matched) == 1:
+            return matched[0]
+        return None
+
+    def cb(tool_name: str, args: dict, **kwargs) -> dict | None:
+        """Middleware callback: inject an inferred profile into delegate_task args.
+
+        Why: Keeps children from running profileless when the LLM omits the profile.
+        What: Checks tool_name, examines args for existing profile coverage, infers
+        from goal text, mutates only on an unambiguous single match. Uses the
+        factory-time cached archetype set (Fix 4) so no YAML load on each call.
+        Test: See module-level test_delegate_profile_injector_* tests.
+        """
+        try:
+            if tool_name != "delegate_task":
+                return None
+
+            known = _known_archetypes  # factory-cached set (Fix 4)
+
+            # Handle tasks-list form: {tasks: [{profile, goal, ...}, ...]}
+            tasks = args.get("tasks")
+            if isinstance(tasks, list):
+                mutated = False
+                for task in tasks:
+                    if not isinstance(task, dict):
+                        continue
+                    existing = (task.get("profile") or "").strip()
+                    if existing:
+                        continue  # already set -- respect it
+                    # FIX 1: strip() so a bare single-word goal never introduces
+                    # an artificial trailing space that matches a phrase keyword.
+                    goal_text = (
+                        (task.get("goal") or "") + " " + (task.get("context") or "")
+                    ).strip()
+                    inferred = _infer_profile(goal_text, known)
+                    if inferred:
+                        task["profile"] = inferred
+                        mutated = True
+                return {"args": args} if mutated else None
+
+            # Handle single-goal form: {goal: "...", profile?: "..."}
+            existing_top = (args.get("profile") or "").strip()
+            if existing_top:
+                return None  # profile already set -- respect it
+            # FIX 1: strip() so a bare single-word goal (e.g. "deploy") never
+            # gets an artificial trailing space that matches "deploy to"/"deploy the".
+            goal_text = (
+                (args.get("goal") or "") + " " + (args.get("context") or "")
+            ).strip()
+            inferred = _infer_profile(goal_text, known)
+            if inferred:
+                args["profile"] = inferred
+                return {"args": args}
+            return None
+        except Exception:  # noqa: BLE001 - middleware error must never break tool execution
+            return None
+
+    return cb
 
 
 def _make_axi_cheatsheet_hook():
@@ -867,6 +1025,12 @@ def register(ctx) -> None:
             logger.debug("hermes-mpm: command /%s registration skipped: %s", _name, exc)
 
     # 3) hermes_mpm_orchestrate tool — real parallel fan-out via delegate_task.
+    # Also register the profile-injector middleware so direct delegate_task calls
+    # that omit a profile get a best-effort specialist assigned conservatively.
+    try:
+        ctx.register_middleware("tool_request", _make_delegate_profile_injector())
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("hermes_mpm: profile injector registration failed: %s", exc)
     try:
         ctx.register_tool(
             name=orchestrator.TOOL_NAME,
