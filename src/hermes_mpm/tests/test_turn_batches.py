@@ -260,3 +260,57 @@ def _pragma_cols(path, table):
         return [dict(r) for r in conn.execute(f"PRAGMA table_info({table})")]
     finally:
         conn.close()
+
+
+# --- record_turn_and_fold (D3: merged turn-batch + per-run fold in one txn) ---
+
+
+def test_record_turn_and_fold_new_turn_bumps_run(db):
+    """A NEW turn inserts the turn_batches row AND folds into the running run in
+    one call; returns 1 (newly recorded)."""
+    runs_db.record_start("run-1", "p", "r", None, "g", 1, "subagent")
+    newly = runs_db.record_turn_and_fold(
+        turn_id="t1",
+        api_request_id="api-1",
+        session_id="run-1",
+        model="glm-4.6",
+        tool_call_count=3,
+        ts=1000,
+    )
+    assert newly == 1
+    assert len(_turn_rows(db)) == 1
+    r = _run_rows(db)["run-1"]
+    assert r["turn_count"] == 1
+    assert r["max_batch_size"] == 3
+
+
+def test_record_turn_and_fold_duplicate_does_not_double_count(db):
+    """A duplicate fire (same api_request_id) is deduped by INSERT OR IGNORE and
+    must NOT bump turn_count again; the second call returns 0."""
+    runs_db.record_start("run-1", "p", "r", None, "g", 1, "subagent")
+    kw = dict(
+        turn_id="t1", api_request_id="api-1", session_id="run-1", model="m", tool_call_count=3, ts=1
+    )
+    assert runs_db.record_turn_and_fold(**kw) == 1
+    assert runs_db.record_turn_and_fold(**kw) == 0  # duplicate
+    assert len(_turn_rows(db)) == 1
+    r = _run_rows(db)["run-1"]
+    assert r["turn_count"] == 1  # counted once
+    assert r["max_batch_size"] == 3
+
+
+def test_record_turn_and_fold_no_run_row_is_still_recorded(db):
+    """The main agent's session matches no run row: the turn is still recorded
+    globally (for batch_stats) but no run is folded — no error."""
+    newly = runs_db.record_turn_and_fold(
+        turn_id="t1",
+        api_request_id="api-main",
+        session_id="main-session",
+        model="m",
+        tool_call_count=2,
+        ts=1,
+    )
+    assert newly == 1
+    assert len(_turn_rows(db)) == 1
+    assert _run_rows(db) == {}  # no run row created or touched
+    assert runs_db.batch_stats()["multi_tool_turns"] == 1

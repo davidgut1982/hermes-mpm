@@ -726,7 +726,7 @@ def test_post_api_request_swallows_db_error(db, monkeypatch):
     def boom(*a, **k):
         raise sqlite3.OperationalError("simulated failure")
 
-    monkeypatch.setattr(runs_db, "record_turn_batch", boom)
+    monkeypatch.setattr(runs_db, "record_turn_and_fold", boom)
     handler = hermes_mpm._make_post_api_request_handler()
     # Must NOT raise.
     handler(assistant_tool_call_count=2, session_id="s", api_request_id="api-1", model="m")

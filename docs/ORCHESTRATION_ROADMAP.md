@@ -143,6 +143,10 @@ Injection is **cache-safe** today (plugin appends to the END of the user message
 
 ### Review outcome (2026-07-03) — decisions + deep-dive
 
+**POLICY (2026-07-03): plugin-only. Do NOT modify hermes-agent.** All engine-tagged items
+below (D2, D4, B-R1, B-R3, B-R5, C3) are **PARKED** — we ship only plugin-side changes to
+keep the lean model merge-clean. The existing 14-file carry-forward stays as-is; no new engine patches.
+
 Clusters A–D above were reviewed; what we're actually pursuing:
 
 - **A — DROPPED (superseded).** Do NOT build rate-limit avoidance (cooldown tracker, fallback reorder).
