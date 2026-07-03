@@ -36,6 +36,7 @@ import logging
 import os
 import random
 import sqlite3
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -218,6 +219,51 @@ def _connect() -> sqlite3.Connection:
     return conn
 
 
+# --- persistent per-thread connection (perf: D1) ---------------------------
+# Reusing ONE connection per thread eliminates the open/close + PRAGMA/WAL churn
+# that otherwise fired on EVERY hook write (~18 connect/close cycles per 3-child
+# batch). The connection is thread-local so the gateway's async loop and each
+# ThreadPoolExecutor child agent get an INDEPENDENT connection (never sharing a
+# cursor across threads), and it is keyed by the resolved db path so a
+# HERMES_HOME change — or a test monkeypatching ``_db_path`` — transparently
+# reconnects instead of reusing a stale handle. ``check_same_thread=False`` is
+# already set on the connection (see ``_connect``).
+_conn_tl = threading.local()
+
+
+def _get_conn() -> sqlite3.Connection:
+    """Return this thread's cached connection, (re)opening on first use or path change."""
+    path = str(_db_path())
+    conn = getattr(_conn_tl, "conn", None)
+    if conn is not None and getattr(_conn_tl, "path", None) == path:
+        return conn
+    if conn is not None:  # path changed under us — drop the stale handle
+        try:
+            conn.close()
+        except Exception:
+            pass
+    conn = _connect()
+    _conn_tl.conn = conn
+    _conn_tl.path = path
+    return conn
+
+
+def _discard_conn() -> None:
+    """Close and forget this thread's cached connection.
+
+    Used after a non-recoverable write error so a poisoned connection (e.g. one
+    left mid-transaction) is never reused — the next call reopens a clean one.
+    """
+    conn = getattr(_conn_tl, "conn", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    _conn_tl.conn = None
+    _conn_tl.path = None
+
+
 def _write(sql: str, params: tuple) -> int:
     """Run one write statement in a BEGIN IMMEDIATE txn with retry-with-jitter.
 
@@ -225,39 +271,40 @@ def _write(sql: str, params: tuple) -> int:
     an explicit BEGIN IMMEDIATE the first write might conflict with another
     writer and get a "database is locked" error. The jitter avoids a thundering
     herd when multiple processes hit the same locked DB.
-    What: Begins IMMEDIATE, executes, commits, returns the affected rowcount. On
-    "database is locked" sleeps a random 0.01–0.1s and retries up to 3 times.
+    What: Reuses this thread's persistent connection (``_get_conn``), begins
+    IMMEDIATE, executes, commits, returns the affected rowcount. On "database is
+    locked" it ROLLS BACK and retries (up to 4 attempts total) on the SAME
+    connection — no reconnect churn. Any other error (or exhausted retries)
+    discards the connection so a poisoned handle is never reused, then re-raises.
     Test: ``test_write_retries_on_locked_db`` + every write-path test.
     """
-    conn = _connect()
-    try:
-        cursor = conn.cursor()
-        cursor.execute("BEGIN IMMEDIATE")
-        cursor.execute(sql, params)
-        conn.commit()
-        return cursor.rowcount
-    except sqlite3.OperationalError as exc:
-        if "database is locked" in str(exc).lower():
-            conn.close()
-            for attempt in range(3):
-                time.sleep(random.uniform(0.01, 0.1))
-                try:
-                    conn = _connect()
-                    cursor = conn.cursor()
-                    cursor.execute("BEGIN IMMEDIATE")
-                    cursor.execute(sql, params)
-                    conn.commit()
-                    return cursor.rowcount
-                except sqlite3.OperationalError:
-                    if attempt == 2:
-                        raise
-                    continue
-        raise
-    finally:
+    for attempt in range(4):
+        conn = _get_conn()
         try:
-            conn.close()
+            cursor = conn.cursor()
+            cursor.execute("BEGIN IMMEDIATE")
+            cursor.execute(sql, params)
+            conn.commit()
+            return cursor.rowcount
+        except sqlite3.OperationalError as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            if "database is locked" in str(exc).lower() and attempt < 3:
+                time.sleep(random.uniform(0.01, 0.1))
+                continue
+            _discard_conn()
+            raise
         except Exception:
-            pass
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            _discard_conn()
+            raise
+    # Unreachable: the loop above either returns or raises. Guard for type-checkers.
+    raise RuntimeError("unreachable: _write retry loop exhausted")
 
 
 def init_db() -> None:
