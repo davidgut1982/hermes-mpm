@@ -314,3 +314,47 @@ def test_record_turn_and_fold_no_run_row_is_still_recorded(db):
     assert len(_turn_rows(db)) == 1
     assert _run_rows(db) == {}  # no run row created or touched
     assert runs_db.batch_stats()["multi_tool_turns"] == 1
+
+
+def test_record_turn_and_fold_stores_llm_ms(db):
+    """The optional llm_ms (engine-measured LLM latency, ms) is stored on the row
+    for the model-vs-tool time split; omitting it stores NULL."""
+    runs_db.record_turn_and_fold(
+        turn_id="t1", api_request_id="api-1", session_id="run-x",
+        model="glm", tool_call_count=2, ts=1, llm_ms=8400,
+    )
+    runs_db.record_turn_and_fold(
+        turn_id="t2", api_request_id="api-2", session_id="run-x",
+        model="glm", tool_call_count=2, ts=2,  # llm_ms omitted -> NULL
+    )
+    rows = {r["api_request_id"]: r for r in _turn_rows(db)}
+    assert rows["api-1"]["llm_ms"] == 8400
+    assert rows["api-2"]["llm_ms"] is None
+
+
+def test_init_db_adds_llm_ms_to_existing_turn_batches(tmp_path, monkeypatch):
+    """init_db ALTER-adds turn_batches.llm_ms on a DB whose turn_batches predates
+    the column, preserving rows; re-running init_db is a clean no-op."""
+    path = tmp_path / "mpm_runs.db"
+    monkeypatch.setattr(runs_db, "_db_path", lambda: path)
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute(
+            "CREATE TABLE turn_batches (api_request_id TEXT PRIMARY KEY, turn_id TEXT, "
+            "session_id TEXT, model TEXT, tool_call_count INTEGER NOT NULL, ts INTEGER NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO turn_batches (api_request_id, tool_call_count, ts) VALUES (?, ?, ?)",
+            ("old", 2, 1),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    runs_db.init_db()
+    assert "llm_ms" in {r["name"] for r in _pragma_cols(path, "turn_batches")}
+    rows = {r["api_request_id"]: r for r in _turn_rows(path)}
+    assert rows["old"]["llm_ms"] is None  # existing row preserved
+
+    runs_db.init_db()  # idempotent
+    assert "llm_ms" in {r["name"] for r in _pragma_cols(path, "turn_batches")}
