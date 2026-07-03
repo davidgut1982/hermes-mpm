@@ -372,7 +372,13 @@ def _make_post_api_request_handler():
             api_request_id = kw.get("api_request_id")
             if not api_request_id:
                 return  # no PK to key the turn row on — skip cleanly
-            newly_recorded = runs_db.record_turn_batch(
+            # D3: record the turn-level signal AND fold it into the matching
+            # running run in ONE transaction (was two separate writes). The fold
+            # is gated INSIDE record_turn_and_fold on the turn being NEWLY recorded
+            # (INSERT OR IGNORE), so a duplicate hook fire (same api_request_id)
+            # never double-counts turn_count; it is a no-op for the main agent
+            # (session_id matches no run row) and for unknown/ended runs.
+            runs_db.record_turn_and_fold(
                 turn_id=kw.get("turn_id"),
                 api_request_id=str(api_request_id),
                 session_id=session_id,
@@ -380,12 +386,6 @@ def _make_post_api_request_handler():
                 tool_call_count=count,
                 ts=int(time.time()),
             )
-            # Per-subagent fold: gated on the turn being NEWLY recorded so a
-            # duplicate hook fire (same api_request_id, deduped by OR IGNORE above)
-            # does not double-count turn_count. No-op for the main agent (its
-            # session_id matches no run row) and for unknown/ended runs.
-            if newly_recorded and session_id:
-                runs_db.record_run_turn(session_id=session_id, tool_call_count=count)
         except Exception as exc:  # never break a turn — telemetry is observational
             logger.debug("mpm-runs: post_api_request telemetry failed (ignored): %s", exc)
 

@@ -264,18 +264,20 @@ def _discard_conn() -> None:
     _conn_tl.path = None
 
 
-def _write(sql: str, params: tuple) -> int:
-    """Run one write statement in a BEGIN IMMEDIATE txn with retry-with-jitter.
+def _execute_txn(work):
+    """Run ``work(cursor)`` inside a BEGIN IMMEDIATE txn with retry-with-jitter.
 
-    Why: SQLite handles concurrent readers well, but writers contend. Without
-    an explicit BEGIN IMMEDIATE the first write might conflict with another
-    writer and get a "database is locked" error. The jitter avoids a thundering
-    herd when multiple processes hit the same locked DB.
+    Why: Both single-statement writes (``_write``) and the merged turn+fold write
+    (``record_turn_and_fold``) need the SAME transaction + retry + poisoned-handle
+    discipline; sharing it keeps that logic in one place. SQLite serializes
+    writers, so an explicit BEGIN IMMEDIATE + jittered retry avoids "database is
+    locked" surfacing under concurrent writers.
     What: Reuses this thread's persistent connection (``_get_conn``), begins
-    IMMEDIATE, executes, commits, returns the affected rowcount. On "database is
-    locked" it ROLLS BACK and retries (up to 4 attempts total) on the SAME
-    connection — no reconnect churn. Any other error (or exhausted retries)
-    discards the connection so a poisoned handle is never reused, then re-raises.
+    IMMEDIATE, calls ``work(cursor)``, commits, and returns whatever ``work``
+    returned. On "database is locked" rolls back and retries (up to 4 attempts)
+    on the SAME connection — no reconnect churn. Any other error (or exhausted
+    retries) discards the connection so a poisoned handle is never reused, then
+    re-raises.
     Test: ``test_write_retries_on_locked_db`` + every write-path test.
     """
     for attempt in range(4):
@@ -283,9 +285,9 @@ def _write(sql: str, params: tuple) -> int:
         try:
             cursor = conn.cursor()
             cursor.execute("BEGIN IMMEDIATE")
-            cursor.execute(sql, params)
+            result = work(cursor)
             conn.commit()
-            return cursor.rowcount
+            return result
         except sqlite3.OperationalError as exc:
             try:
                 conn.rollback()
@@ -304,7 +306,22 @@ def _write(sql: str, params: tuple) -> int:
             _discard_conn()
             raise
     # Unreachable: the loop above either returns or raises. Guard for type-checkers.
-    raise RuntimeError("unreachable: _write retry loop exhausted")
+    raise RuntimeError("unreachable: _execute_txn retry loop exhausted")
+
+
+def _write(sql: str, params: tuple) -> int:
+    """Run one write statement in a BEGIN IMMEDIATE txn, returning the rowcount.
+
+    Thin wrapper over ``_execute_txn`` (persistent per-thread connection + retry).
+    The ``_write(sql, params) -> int`` contract is unchanged.
+    Test: ``test_write_retries_on_locked_db`` + every write-path test.
+    """
+
+    def _do(cursor: sqlite3.Cursor) -> int:
+        cursor.execute(sql, params)
+        return cursor.rowcount
+
+    return _execute_txn(_do)
 
 
 def init_db() -> None:
@@ -819,6 +836,52 @@ def record_run_turn(session_id: str, tool_call_count: int) -> None:
         "WHERE run_id = ? AND status = ?",
         (int(tool_call_count), session_id, STATUS_RUNNING),
     )
+
+
+def record_turn_and_fold(
+    turn_id: Optional[str],
+    api_request_id: str,
+    session_id: Optional[str],
+    model: Optional[str],
+    tool_call_count: int,
+    ts: int,
+) -> int:
+    """Record one turn's batch row AND fold it into its running run — ONE txn (D3).
+
+    Why: The post_api_request hook previously did TWO separate writes per
+    tool-emitting turn (``record_turn_batch`` INSERT then ``record_run_turn``
+    UPDATE) — two BEGIN IMMEDIATE/commit cycles and two writer-lock acquisitions.
+    Merging them into a single transaction halves the per-turn write cost on the
+    hottest telemetry path.
+    What: INSERT OR IGNORE the turn_batches row (keyed by api_request_id); if it
+    was NEWLY inserted AND a session_id is given, bump the matching RUNNING run's
+    turn_count/max_batch_size in the SAME transaction. Returns the INSERT rowcount
+    (1 new / 0 duplicate), preserving the caller's "newly recorded" signal and the
+    duplicate-fire dedup guarantee. No-op fold for the main agent (session_id
+    matches no run row) and for unknown/ended runs.
+    Test: ``test_record_turn_and_fold_*`` in test_turn_batches.py +
+    ``test_post_api_request_*`` in test_runs_hooks.py.
+    """
+
+    def _do(cursor: sqlite3.Cursor) -> int:
+        cursor.execute(
+            "INSERT OR IGNORE INTO turn_batches "
+            "(api_request_id, turn_id, session_id, model, tool_call_count, ts) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (api_request_id, turn_id, session_id, model, int(tool_call_count), int(ts)),
+        )
+        newly = cursor.rowcount
+        if newly and session_id:
+            cursor.execute(
+                "UPDATE runs "
+                "SET turn_count = COALESCE(turn_count, 0) + 1, "
+                "    max_batch_size = MAX(COALESCE(max_batch_size, 0), ?) "
+                "WHERE run_id = ? AND status = ?",
+                (int(tool_call_count), session_id, STATUS_RUNNING),
+            )
+        return newly
+
+    return _execute_txn(_do)
 
 
 def purge_old_turn_batches(retention_days: int, now: Optional[int] = None) -> int:
