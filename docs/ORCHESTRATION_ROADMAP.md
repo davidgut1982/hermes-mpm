@@ -141,9 +141,54 @@ Injection is **cache-safe** today (plugin appends to the END of the user message
 - **D3 (plugin):** merge the two `post_api_request` telemetry writes into one transaction (`__init__.py:366`).
 - **D4 (engine):** reuse one per-batch timeout executor instead of N ephemeral ones (`delegate_tool.py:1938`); `lru_cache` toolset-name lookups.
 
-### First strikes (best speed-per-effort, all plugin-only)
-**A2** (1-line fallback reorder) → **A1** (cooldown tracker) → **C1** (cheatsheet gate) → **B1** (response cache).
-A-cluster attacks the 196 daily backoff events directly; C1 is a trivial token win on every short turn.
+### Review outcome (2026-07-03) — decisions + deep-dive
+
+Clusters A–D above were reviewed; what we're actually pursuing:
+
+- **A — DROPPED (superseded).** Do NOT build rate-limit avoidance (cooldown tracker, fallback reorder).
+  Decision: **migrate the tier→model map off free OpenRouter models onto z.ai / glm** — removes the
+  196 daily 429-backoffs at the source. Scope: remap `free_background` / `cheap_workhorse` / `main`
+  (review `strong`) to glm models (e.g. `glm-4.7-flash` cheap/background, `glm-4.5` main,
+  `glm-5.2` / deepseek-pro strong). One `DEFAULT_TIERS` edit + config; verify z.ai quota headroom. **This is the real "A".**
+- **C — KEEP the AXI cheatsheet as-is** (valued for AXI-tool guidance). C1/C2 (gate/latch) dropped.
+  C3 (pass `profile=` into `pre_llm_call`) stays as a minor routing-precision win.
+- **B — REFOCUSED to the real retrieval workload** (file / web / GitHub) — see below. Weather/status
+  items (B2–B5) are the tail, deprioritized; B1 folds into the retrieval cache work.
+- **D — DEEP-DIVE done**, implementable plan below.
+
+### B (retrieval) — the real high-frequency workload
+Telemetry: **~60% of runs are retrieval** (file / gh / web / kb); every one costs ≥1 full LLM round-trip
+(~3.6–8.6s baseline on the local QwenPaw-9B).
+- **B-R1 (engine, HIGH):** **read-through web cache.** `web_tools.py` already *writes* fetched pages to
+  `cache/web/<slug>-<sha>.md` but **never reads them back before re-fetching** (`web_tools.py:~366-433`) —
+  it's a spill buffer, not a cache. Add `exists() + TTL` before the fetch. Saves ~2–5s/URL + a re-extract turn.
+- **B-R2 (plugin, HIGH):** **deterministic retrieval fast-paths** in `intent.py` — `read file <path>`,
+  `gh pr view <N>` / `gh issue view <N>`, `fetch <url>` → run `read_file` / `gh-axi` / cached `web_extract`
+  in-process and return content, skipping the LLM turn (3–6s each). Builds on the existing fast-path pattern + AXI cheatsheet.
+- **B-R3 (engine, MED):** **parallel `web_extract`** — `asyncio.gather` multi-URL extracts (sequential today) → N×latency collapses to max().
+- **B-R4 (plugin, MED):** `gh-axi --batch` mode (`gh-axi pr view 42 55 67` via `Promise.all`) — concurrent PR/issue fetch; expose in the cheatsheet.
+- **B-R5 (engine, LOW-MED):** session-scoped file cache (`path → (mtime, content)`) — skip redundant re-reads in edit-loop profiles.
+
+### D (deep-dive) — hot-path / concurrency implementation plan
+The wins converge on ONE design: a **persistent-connection telemetry writer** that removes essentially all
+SQLite overhead from the hot path. `check_same_thread=False` is already set (`runs_db.py:209`); the gateway
+runs an async loop + a child ThreadPoolExecutor, so thread-local connections are the safe primitive.
+
+| # | Fix | Plugin/Engine | Effort | Risk | Saves |
+|---|-----|---------------|--------|------|-------|
+| D1 | **Thread-local persistent connections** in `runs_db` (drop ~18 open/close cycles per 3-child batch) | plugin | S | Low | 36–90 ms/batch |
+| D3 | **Merge the two per-turn telemetry writes** (`record_turn_batch`+`record_run_turn`) into one `BEGIN IMMEDIATE` txn | plugin | S | Low | 1 write cycle/turn/child |
+| D5 | **Single async writer queue** — fire-and-forget `_enqueue_write()` for observational telemetry; one dedicated writer micro-batches, killing WAL writer contention (10–100 ms/collision) | plugin | M | Med | scales with fan-out |
+| D2 | **mtime-keyed `lru_cache` on `_load_config()`** — 13 call sites re-parse YAML per fan-out | engine (carry-fwd) | S | Low-Med | 40–120 ms/fan-out |
+| D4 | **Raise `max_workers` 3→5** via existing `DELEGATION_MAX_CONCURRENT_CHILDREN` env knob + queue-depth log (pair with child_timeout) | engine config | S | Low | ~40% on 5-task fan-outs |
+
+**Build order (one plugin PR):** D1 → extend into the D5 writer actor → fold D3's merged txn into the queue consumer.
+D2 is a separate engine carry-forward patch; D4 is config/env. Sync paths needing a rowcount
+(`record_start/end`, `stamp_delegation_id`) keep the direct write; only observational telemetry goes async.
+Tests to update: `test_runs_db.py`, `test_runs_hooks.py`.
+
+### First strikes (revised, all plugin-only unless noted)
+**D1** (persistent connections) → **B-R2** (deterministic retrieval fast-paths) → **B-R1** (web-cache read-through, engine 1-liner) → **D3/D5** (telemetry writer actor). Standalone: the **z.ai tier remap** that retires cluster A.
 
 ## Notes / provenance
 
