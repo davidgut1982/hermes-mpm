@@ -372,6 +372,16 @@ def _make_post_api_request_handler():
             api_request_id = kw.get("api_request_id")
             if not api_request_id:
                 return  # no PK to key the turn row on — skip cleanly
+            # Capture the LLM call latency the engine measured for this turn
+            # (api_duration is SECONDS; store ms) so the ~10s inter-turn gap can be
+            # split into model time (llm_ms) vs tool time (gap - llm_ms) — the data
+            # needed to aim latency work at the bigger half.
+            api_duration = kw.get("api_duration")
+            llm_ms = (
+                int(api_duration * 1000)
+                if isinstance(api_duration, (int, float))
+                else None
+            )
             # D3: record the turn-level signal AND fold it into the matching
             # running run in ONE transaction (was two separate writes). The fold
             # is gated INSIDE record_turn_and_fold on the turn being NEWLY recorded
@@ -384,6 +394,7 @@ def _make_post_api_request_handler():
                 session_id=session_id,
                 model=kw.get("model"),
                 tool_call_count=count,
+                llm_ms=llm_ms,
                 ts=int(time.time()),
             )
         except Exception as exc:  # never break a turn — telemetry is observational

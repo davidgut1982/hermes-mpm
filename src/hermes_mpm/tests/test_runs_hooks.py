@@ -763,6 +763,29 @@ def test_register_wires_post_api_request_hook(monkeypatch, tmp_path):
     assert "post_api_request" in ctx.hooks
 
 
+def test_post_api_request_records_llm_ms_from_api_duration(db):
+    """The hook converts the engine's api_duration (seconds) to llm_ms (ms) and
+    stores it on the turn row, enabling the model-vs-tool time split."""
+    handler = hermes_mpm._make_post_api_request_handler()
+    handler(
+        assistant_tool_call_count=2,
+        session_id="s",
+        turn_id="t1",
+        api_request_id="api-1",
+        model="m",
+        api_duration=8.4,
+    )
+    conn = sqlite3.connect(str(db))
+    try:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT llm_ms FROM turn_batches WHERE api_request_id = 'api-1'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row["llm_ms"] == 8400
+
+
 def test_maybe_startup_maintenance_purges_turn_batches(db, monkeypatch):
     """The lazy startup maintenance also purges old turn_batches rows."""
     monkeypatch.setenv("_HERMES_GATEWAY", "1")

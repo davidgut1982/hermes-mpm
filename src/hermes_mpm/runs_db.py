@@ -104,6 +104,7 @@ CREATE TABLE IF NOT EXISTS turn_batches (
     session_id TEXT,
     model TEXT,
     tool_call_count INTEGER NOT NULL,
+    llm_ms INTEGER,
     ts INTEGER NOT NULL
 );
 """
@@ -343,7 +344,8 @@ def init_db() -> None:
     try:
         _migrate_legacy_table_name(conn)
         conn.executescript(_TABLE_SQL)
-        _ensure_columns(conn)  # fill columns a migrated legacy table may lack
+        _ensure_columns(conn)  # fill columns a migrated legacy runs table may lack
+        _ensure_turn_batches_columns(conn)  # + the llm_ms timing column
         conn.executescript(_INDEX_SQL)  # indexes only after columns exist
     finally:
         conn.close()
@@ -401,6 +403,20 @@ def _ensure_columns(conn: sqlite3.Connection) -> None:
                 "turn_count",
             ) else f"ALTER TABLE runs ADD COLUMN {col} TEXT")
             logger.debug("mpm-runs: added %s column", col)
+
+
+def _ensure_turn_batches_columns(conn: sqlite3.Connection) -> None:
+    """ALTER-add columns missing from an EXISTING ``turn_batches`` table.
+
+    Why: A turn_batches table created before the ``llm_ms`` timing column existed
+    must gain it without losing rows; guarded so re-running init_db is a no-op.
+    What: Reads PRAGMA table_info(turn_batches); ADDs ``llm_ms`` if absent.
+    Test: ``test_init_db_adds_llm_ms_to_existing_turn_batches``.
+    """
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(turn_batches)")}
+    if "llm_ms" not in cols:
+        conn.execute("ALTER TABLE turn_batches ADD COLUMN llm_ms INTEGER")
+        logger.debug("mpm-runs: added turn_batches.llm_ms column")
 
 
 def record_start(
@@ -845,6 +861,7 @@ def record_turn_and_fold(
     model: Optional[str],
     tool_call_count: int,
     ts: int,
+    llm_ms: Optional[int] = None,
 ) -> int:
     """Record one turn's batch row AND fold it into its running run — ONE txn (D3).
 
@@ -866,9 +883,17 @@ def record_turn_and_fold(
     def _do(cursor: sqlite3.Cursor) -> int:
         cursor.execute(
             "INSERT OR IGNORE INTO turn_batches "
-            "(api_request_id, turn_id, session_id, model, tool_call_count, ts) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (api_request_id, turn_id, session_id, model, int(tool_call_count), int(ts)),
+            "(api_request_id, turn_id, session_id, model, tool_call_count, llm_ms, ts) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                api_request_id,
+                turn_id,
+                session_id,
+                model,
+                int(tool_call_count),
+                (int(llm_ms) if llm_ms is not None else None),
+                int(ts),
+            ),
         )
         newly = cursor.rowcount
         if newly and session_id:
