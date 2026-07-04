@@ -136,11 +136,32 @@ def _make_subagent_start_handler():
             run_id = kw.get("child_session_id")
             if not run_id:
                 return  # nothing to key on — skip cleanly
+            # Prefer a REAL profile/archetype key if the engine ever provides one.
+            # LIMITATION (verified 2026-07 against hermes-current
+            # tools/delegate_tool.py): the engine's subagent_start emission
+            # (_build_child_agent, ~L1431) passes ONLY child_role=effective_role —
+            # it does NOT forward the resolved ``profile_name`` local (which it
+            # otherwise stashes as ``child.profile`` for pre_llm_call routing).
+            # So today ``child_role`` ('leaf'/'orchestrator') is the only signal
+            # available here and profile falls back to it. Recording the true
+            # archetype needs either an engine change (add child_profile=profile_name
+            # to that hook call) or a different capture point — the tool_request
+            # profile-injector sees args["profile"] but on the PARENT side before the
+            # child session_id exists, so it is not cleanly correlatable to this run
+            # without a racy parent-keyed global (deliberately avoided). The lookup
+            # below is future-proof: the day the engine forwards the profile, it is
+            # recorded with zero further plugin changes.
+            profile = (
+                kw.get("child_profile")
+                or kw.get("profile")
+                or kw.get("archetype")
+                or kw.get("child_role")  # fallback: engine does not expose profile yet
+            )
             runs_db.record_start(
                 run_id=str(run_id),
                 parent_session_id=kw.get("parent_session_id"),
                 role=kw.get("child_role"),
-                profile=kw.get("child_role"),  # best-effort: role doubles as profile
+                profile=profile,
                 goal=kw.get("child_goal"),
                 started_at=int(time.time()),
                 run_type="subagent",
