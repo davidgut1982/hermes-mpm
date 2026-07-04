@@ -554,12 +554,22 @@ _DECOMPOSE_HINT: str = (
     " via hermes_mpm_orchestrate instead of doing it inline -- each subtask names a"
     " `profile` whose system prompt + tools load for that child. One specialist task ->"
     " one subtask; several INDEPENDENT tasks -> batch them in ONE call for parallel"
-    " fan-out (max 5 concurrent). Route by profile: code/implement/refactor->engineer;"
-    " diagnose failures or tracebacks->debugger; web/news/current/arxiv->search;"
+    " fan-out (max 5 concurrent). Route by profile: code/implement/refactor/audit->engineer;"
+    " diagnose failures or tracebacks->debugger; web/news/current/arxiv/fetch/extract->search;"
     " our KB/notes/lore->kb; services/cluster/deploy->ops; proxmox/prometheus->homelab;"
-    " file ops or OCR->files; email->mail; scheduling->calendar; git/PRs->version-control;"
-    " build an MCP server->mcp-builder. For a search subtask, put the actual query in"
-    " its `context` so the child runs tavily-axi on the live web, not training data."
+    " file ops or OCR->files; email->mail; scheduling/calendar events->calendar;"
+    " git/PRs->version-control; build an MCP server->mcp-builder."
+    " If you call delegate_task directly instead of hermes_mpm_orchestrate, you MUST"
+    " still set `profile` to the matching specialist using the same routing table above"
+    " (e.g. scheduling->calendar, code/refactor/audit->engineer, diagnose->debugger,"
+    " web/fetch/extract->search, our KB->kb, services/cluster->ops, email->mail,"
+    " documents/OCR->files, git/PR->version-control). IMPORTANT: for a leaf specialist"
+    " the delegate_task schema warns that 'a profile's system_prompt replaces the"
+    " child's prompt' -- this is EXPECTED and desired; the replacement is exactly how"
+    " the specialist's prompt and tools load. Only orchestrator children need the default"
+    " prompt. Never delegate substantive work without a profile."
+    " For a search subtask, put the actual query in its `context` so the child runs"
+    " tavily-axi on the live web, not training data."
     " Handle inline ONLY when the turn is trivial conversation, a clarifying question,"
     " or reformatting content already in front of you -- or when the user explicitly"
     " says to do it yourself. When the user says 'do it'/'go ahead'/'lore it' about"
@@ -719,6 +729,12 @@ def _make_delegate_profile_injector():
             "add a function",
             "add a method",
             "write a function",
+            # audit/review phrases (high precision — full phrases only)
+            "audit the codebase",
+            "audit the code",
+            "review the code",
+            "codebase",
+            "the codebase",
         ],
         "debugger": [
             "debug",
@@ -738,6 +754,14 @@ def _make_delegate_profile_injector():
             "search the web",
             "look up online",
             "recent news",
+            # web-fetch / article extraction phrases
+            "fetch and extract",
+            "extract the content of",
+            "extract the full content",
+            "fetch the url",
+            "scrape the",
+            "the article at",
+            "content of this article",
         ],
         "kb": [
             "our kb",
@@ -767,6 +791,38 @@ def _make_delegate_profile_injector():
             "git rebase",
             "merge conflict",
             "cherry-pick",
+        ],
+        # calendar: scheduling / event creation phrases (high precision)
+        "calendar": [
+            "calendar event",
+            "add an event",
+            "add event",
+            "create an event",
+            "create event",
+            "schedule a meeting",
+            "on my calendar",
+            "to my calendar",
+            "multi-day event",
+            "multi day event",
+        ],
+        # files: document / OCR / nextcloud phrases (NOT bare "file" — too broad)
+        "files": [
+            "ocr",
+            "extract the text from",
+            "read the document",
+            "the pdf",
+            "nextcloud",
+            "a document",
+        ],
+        # mail: email ACTION phrases only — NOT bare "email" or service names
+        # so "audit the fastmail-mcp codebase" does NOT collide here.
+        "mail": [
+            "send an email",
+            "send email",
+            "email to",
+            "reply to the email",
+            "check my email",
+            "my inbox",
         ],
     }
 
@@ -830,6 +886,14 @@ def _make_delegate_profile_injector():
                         (task.get("goal") or "") + " " + (task.get("context") or "")
                     ).strip()
                     inferred = _infer_profile(goal_text, known)
+                    # [MPM-INJECTOR] diagnostic — logs every delegate_task seen
+                    logger.info(
+                        "[MPM-INJECTOR] delegate_task seen (tasks-list): "
+                        "existing_profile=%r inferred=%r goal=%.80s",
+                        existing or None,
+                        inferred,
+                        goal_text,
+                    )
                     if inferred:
                         task["profile"] = inferred
                         mutated = True
@@ -845,6 +909,14 @@ def _make_delegate_profile_injector():
                 (args.get("goal") or "") + " " + (args.get("context") or "")
             ).strip()
             inferred = _infer_profile(goal_text, known)
+            # [MPM-INJECTOR] diagnostic — logs every delegate_task seen
+            logger.info(
+                "[MPM-INJECTOR] delegate_task seen (single-goal): "
+                "existing_profile=%r inferred=%r goal=%.80s",
+                existing_top or None,
+                inferred,
+                goal_text,
+            )
             if inferred:
                 args["profile"] = inferred
                 return {"args": args}
