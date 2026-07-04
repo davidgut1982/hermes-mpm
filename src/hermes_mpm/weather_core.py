@@ -276,6 +276,12 @@ def answer_weather(text: str, explicit_location: Optional[str] = None) -> str:
     try:
         place = (explicit_location or "").strip() or extract_location(text)
 
+        # Canonical guard: "home"/"here"/etc. (from an explicit `/weather home`
+        # arg OR from extraction) are NOT geocodable places — they mean the
+        # default location. Without this, "home" geocodes to Homyel, Belarus.
+        if place and place.casefold() in _HOME_ALIASES:
+            place = None
+
         if place:
             geo = geocode(place)
             if geo is None:
