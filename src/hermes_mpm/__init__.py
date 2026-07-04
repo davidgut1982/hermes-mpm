@@ -644,7 +644,8 @@ _AXI_CHEATSHEET: str = (
     "  cluster-ops-axi service <host> <unit>\n"
     "  cluster-ops-axi exec <host> <command>\n\n"
     "OTHER:\n"
-    '  weather-axi current "<location>" | forecast "<location>" [--days N]\n'
+    "  weather-axi current <lat> <lon> | forecast <lat> <lon> [--days N]  "
+    "(two UNQUOTED args, e.g. `weather-axi current 42.3147 -88.4487`; never pass 'home')\n"
     "  ocr-axi image <path> | pdf-text <path>\n\n"
     "ROUTING: web/news/current events → tavily-axi or exa-axi; "
     "stored knowledge → lore-axi kb-search; ops → cluster-ops-axi."
