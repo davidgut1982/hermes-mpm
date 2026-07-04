@@ -687,6 +687,18 @@ def _make_decompose_hint_hook():
             except Exception:
                 pass
             return {"context": _LEAF_BATCH_HINT}
+        # Suppress on async-completion re-entry turns. When the engine re-injects
+        # a background delegation result as a user message, that message starts
+        # with _ASYNC_MARKER_PREFIX. Injecting _DECOMPOSE_HINT here pushes the PM
+        # to re-dispatch the same hermes_mpm_orchestrate call instead of simply
+        # reporting the completed result — the root cause of duplicate delegations.
+        msg = kw.get("user_message") or ""
+        if msg.lstrip().startswith(_ASYNC_MARKER_PREFIX):
+            try:
+                orchestrator.clear_agent()
+            except Exception:
+                pass
+            return None
         # Suppress on short / referential messages. These are almost always a
         # single action tied to prior conversation context ("lore it", "do it",
         # "yes", "go ahead", "continue"), NOT a multi-part request. Injecting
@@ -696,7 +708,6 @@ def _make_decompose_hint_hook():
         # Finding 3(a): clear the captured agent on these short turns too — the
         # capture below is skipped here, so without an explicit clear a short
         # referential turn would inherit a STALE agent captured by a prior turn.
-        msg = kw.get("user_message") or ""
         if len(msg.strip().split()) <= 6:
             try:
                 orchestrator.clear_agent()
@@ -969,6 +980,12 @@ def _make_axi_cheatsheet_hook():
         # Suppress on subagent turns — children get a scoped AXI hint via
         # their task context (passed by the orchestrator), not the full sheet.
         if platform in ("subagent", "leaf"):
+            return None
+        # Suppress on async-completion re-entry turns — the PM is reporting a
+        # completed result, not starting new work; injecting the cheatsheet here
+        # adds noise and can nudge re-dispatch of the just-completed delegation.
+        msg = kw.get("user_message") or ""
+        if msg.lstrip().startswith(_ASYNC_MARKER_PREFIX):
             return None
         return {"context": _AXI_CHEATSHEET}
 

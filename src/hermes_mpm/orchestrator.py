@@ -21,8 +21,10 @@ and assert the payload shape). See test_orchestrator.py.
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import json
 import logging
+import time
 from typing import Any, Dict, List, Optional
 
 from . import profiles
@@ -45,6 +47,15 @@ _CTX = None
 _AGENT_CTX: contextvars.ContextVar = contextvars.ContextVar(
     "hermes_mpm_captured_agent", default=None
 )
+
+# Dedup guard for handle(): maps a stable goal+subtask hash → last-dispatch
+# monotonic timestamp. Prevents identical fan-outs from firing twice in a row
+# when an async-completion turn re-enters the conversation and the model
+# (incorrectly) tries to re-dispatch the same hermes_mpm_orchestrate call.
+# TTL is intentionally short — 90 s is enough to cover any realistic turn
+# round-trip while avoiding cross-session false positives on long sessions.
+_RECENT_DISPATCHES: dict[str, float] = {}
+_DEDUP_TTL_SECONDS: float = 90.0
 
 
 def capture_agent(agent) -> None:
@@ -81,6 +92,29 @@ def clear_agent() -> None:
     Test: capture_agent(x); clear_agent(); current_agent() is None.
     """
     _AGENT_CTX.set(None)
+
+
+def _dispatch_key(args: dict) -> str:
+    """Build a stable dedup key from goal + sorted subtask (profile, goal) pairs.
+
+    Why: Identical fan-outs triggered by async-completion re-entry must be
+    suppressed; the key must be stable across equivalent calls regardless of
+    dict-insertion order.
+    What: Normalizes the overall goal string and each subtask's (profile, goal)
+    pair, sorts the pair list, and returns a short SHA-256 hex digest.
+    Test: two calls with the same goal+subtasks produce the same key; different
+    goal or subtask set produces a different key.
+    """
+    goal = (args.get("goal") or "").strip().lower()
+    subtasks = args.get("subtasks") or []
+    pairs = sorted(
+        (
+            (str(s.get("profile") or "").strip().lower(), str(s.get("goal") or "").strip().lower())
+            for s in subtasks
+        )
+    )
+    raw = json.dumps({"goal": goal, "subtasks": pairs}, sort_keys=True)
+    return hashlib.sha256(raw.encode()).hexdigest()
 
 
 DELEGATE_TOOL = "delegate_task"
@@ -309,6 +343,36 @@ def handle(args: Dict[str, Any], **_kwargs) -> str:
                 "blocked": blocked,
             }
         )
+
+    # Dedup guard: suppress identical fan-outs triggered by async-completion
+    # re-entry (the root cause of duplicate calendar events). Wrap the entire
+    # check so any failure in the dedup logic falls through to normal dispatch.
+    try:
+        _now = time.monotonic()
+        # Prune expired entries first to keep the dict from growing unbounded.
+        expired = [k for k, ts in _RECENT_DISPATCHES.items() if _now - ts > _DEDUP_TTL_SECONDS]
+        for k in expired:
+            _RECENT_DISPATCHES.pop(k, None)
+        _key = _dispatch_key(args)
+        if _key in _RECENT_DISPATCHES:
+            logger.warning(
+                "hermes-mpm orchestrate: duplicate suppressed — identical goal+subtasks "
+                "dispatched %.1fs ago (TTL=%ss)",
+                _now - _RECENT_DISPATCHES[_key],
+                _DEDUP_TTL_SECONDS,
+            )
+            return json.dumps(
+                {
+                    "status": "duplicate_suppressed",
+                    "note": (
+                        "A delegation for this exact goal is already in-flight or completed "
+                        "in the last 90s. Report the prior result to the user; do not re-dispatch."
+                    ),
+                }
+            )
+        _RECENT_DISPATCHES[_key] = _now
+    except Exception as _dedup_exc:
+        logger.debug("hermes-mpm orchestrate: dedup check failed (falling through): %s", _dedup_exc)
 
     payload = {"tasks": allowed, "role": LEAF_ROLE}
 
