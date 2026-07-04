@@ -82,6 +82,32 @@ def test_subagent_start_handler_creates_running(db):
     assert rows["c1"]["role"] == "engineer"
     assert rows["c1"]["goal"] == "build it"
     assert rows["c1"]["run_type"] == "subagent"
+    # No profile key from the engine today -> profile falls back to the role.
+    assert rows["c1"]["profile"] == "engineer"
+
+
+def test_subagent_start_handler_records_real_profile_when_present(db):
+    """A real profile key (child_profile/profile/archetype) beats the role fallback.
+
+    Why: runs.profile must record the true archetype (e.g. 'calendar') so we can
+    observe which specialist loaded — the role ('leaf') is not the profile. This
+    guards the future-proof lookup: the day the engine forwards the profile, it is
+    recorded without further plugin changes.
+    What: subagent_start with both child_role='leaf' and child_profile='calendar'
+    stores profile='calendar', role='leaf'.
+    Test: this test.
+    """
+    handler = hermes_mpm._make_subagent_start_handler()
+    handler(
+        parent_session_id="p1",
+        child_session_id="c1",
+        child_role="leaf",
+        child_profile="calendar",
+        child_goal="make an event",
+    )
+    r = _rows(db)["c1"]
+    assert r["role"] == "leaf"
+    assert r["profile"] == "calendar"
 
 
 def test_subagent_stop_handler_closes_with_mapped_status(db):
