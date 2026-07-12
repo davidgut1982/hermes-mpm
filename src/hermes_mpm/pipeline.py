@@ -484,6 +484,22 @@ def handle_verify_gate(args: Dict[str, Any], **_ctx: Any) -> str:
                     }
                 )
                 all_pass = True  # hard gate overrides self-reported checks
+
+                if all_pass:
+                    phase_data["status"] = "done"
+
+                return json.dumps(
+                    {
+                        "success": True,
+                        "task_id": task_id,
+                        "phase": phase,
+                        "passed": True,
+                        "hard_gate": gate_result,
+                        "message": f"HARD GATE PASSED — no-mistakes enforcement "
+                        f"confirmed. {gate_result.get('details', '')[:200]}",
+                        "evidence_count": len(evidence),
+                    }
+                )
         # ── END HARD GATE ────────────────────────────────────────────────
 
         if all_pass:
