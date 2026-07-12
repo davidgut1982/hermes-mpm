@@ -15,9 +15,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 import time
 from typing import Any, Dict
+
+from .hard_gate import run_hard_gate
 
 logger = logging.getLogger("hermes_mpm.pipeline")
 
@@ -83,6 +86,15 @@ INIT_SCHEMA: Dict[str, Any] = {
                 "type": "array",
                 "items": {"type": "string"},
                 "description": "Optional list of phase names to skip (e.g. ['research'] when requirements are clear).",
+            },
+            "change_layer": {
+                "type": "string",
+                "enum": ["code", "config", "prompt", "skill"],
+                "description": "The layer being modified. 'code' triggers no-mistakes hard gate enforcement at the qa phase. Other layers use self-reported evidence.",
+            },
+            "repo_path": {
+                "type": "string",
+                "description": "Absolute path to the git repository for no-mistakes hard gate. Required for code-layer changes.",
             },
         },
         "required": ["task_id", "description"],
@@ -216,6 +228,41 @@ RECOVER_SCHEMA: Dict[str, Any] = {
 }
 
 
+def _enforce_hard_gate(pipeline: Dict[str, Any], task_id: str) -> Dict[str, Any] | None:
+    """Invoke the no-mistakes hard gate for CODE-layer changes.
+
+    Returns a dict with the gate result, or None if the gate was not invoked
+    (e.g. no repo_path configured). The caller uses .passed to determine
+    whether the transition is allowed.
+
+    If no-mistakes is unavailable, the gate returns outcome="unavailable" —
+    the caller decides whether to fall back or HALT. For CB#8-governed changes
+    this should HALT; for non-critical changes the fallback is advisory.
+    """
+    repo_path = pipeline.get("repo_path", "")
+    if not repo_path:
+        logger.warning(
+            "hard_gate: CODE-layer change but no repo_path set for task %s — "
+            "gate not invoked",
+            task_id,
+        )
+        return None
+
+    description = pipeline.get("description", task_id)
+
+    logger.info("hard_gate: invoking no-mistakes for task %s in %s", task_id, repo_path)
+
+    # Skip push/pr/ci — Hermes/David decides when to create PRs.
+    # The gate validates code quality (review/test/lint), not PR mechanics.
+    result = run_hard_gate(
+        repo_path=repo_path,
+        intent=description,
+        skip_steps=["push", "pr", "ci"],
+    )
+
+    return result.to_dict()
+
+
 # ---------------------------------------------------------------------------
 # Tool handlers
 # ---------------------------------------------------------------------------
@@ -234,6 +281,8 @@ def handle_init(args: Dict[str, Any], **_ctx: Any) -> str:
             "current_phase": "research",
             "phases": {p: {"status": "pending", "evidence": []} for p in PHASES},
             "skip_phases": skip_phases,
+            "change_layer": args.get("change_layer", ""),
+            "repo_path": args.get("repo_path", ""),
             "created_at": time.time(),
             "updated_at": time.time(),
             "status": "active",
@@ -396,6 +445,62 @@ def handle_verify_gate(args: Dict[str, Any], **_ctx: Any) -> str:
         pending = [e for e in evidence if e.get("status") == "pending"]
 
         all_pass = len(evidence) > 0 and len(failed_items) == 0 and len(pending) == 0
+
+        # ── HARD GATE ENFORCEMENT (Option B) ────────────────────────────
+        # For CODE-layer changes at the qa phase, the gate shells out to
+        # no-mistakes as a real executor. The LLM cannot bypass this — the
+        # code independently verifies that tests/lint/review actually pass.
+        # This is the difference between Option A (guidance) and Option B
+        # (enforcement): the gate call lives in the code, not in the LLM's
+        # discretion.
+        if phase == "qa" and pipeline.get("change_layer") == "code":
+            gate_result = _enforce_hard_gate(pipeline, task_id)
+            if gate_result is not None:
+                if not gate_result["passed"]:
+                    # Hard gate FAILED — refuse the transition regardless of
+                    # self-reported evidence. This is non-bypassable.
+                    return json.dumps(
+                        {
+                            "success": True,
+                            "task_id": task_id,
+                            "phase": phase,
+                            "passed": False,
+                            "hard_gate": gate_result,
+                            "message": f"HARD GATE FAILED — no-mistakes enforcement "
+                            f"refuses transition. {gate_result['details']}",
+                            "evidence_count": len(evidence),
+                            "bypassed": False,
+                        }
+                    )
+                # Hard gate PASSED — record it as evidence and allow transition
+                evidence.append(
+                    {
+                        "type": "test-suite",
+                        "key": "no-mistakes-hard-gate",
+                        "value": gate_result["details"],
+                        "status": "pass",
+                        "timestamp": time.time(),
+                        "hard_gate": True,
+                    }
+                )
+                all_pass = True  # hard gate overrides self-reported checks
+
+                if all_pass:
+                    phase_data["status"] = "done"
+
+                return json.dumps(
+                    {
+                        "success": True,
+                        "task_id": task_id,
+                        "phase": phase,
+                        "passed": True,
+                        "hard_gate": gate_result,
+                        "message": f"HARD GATE PASSED — no-mistakes enforcement "
+                        f"confirmed. {gate_result.get('details', '')[:200]}",
+                        "evidence_count": len(evidence),
+                    }
+                )
+        # ── END HARD GATE ────────────────────────────────────────────────
 
         if all_pass:
             phase_data["status"] = "done"

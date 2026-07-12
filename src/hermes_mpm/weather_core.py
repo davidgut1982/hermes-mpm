@@ -56,6 +56,24 @@ _TRAILING_NOISE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Self-referential "location" words that mean "the user's default location",
+# NOT a geocodable place. Without this, "weather at home" geocodes "home" to
+# Homyel, Belarus (Open-Meteo fuzzy match). Treat these as no-explicit-location
+# so the caller falls back to DEFAULT_LAT/LON (Woodstock, IL).
+_HOME_ALIASES = frozenset(
+    {
+        "home",
+        "here",
+        "my home",
+        "my house",
+        "my place",
+        "my location",
+        "the house",
+        "current location",
+        "my current location",
+    }
+)
+
 
 def is_weather_intent(text: str) -> bool:
     """True if *text* looks like a weather request."""
@@ -82,6 +100,11 @@ def extract_location(text: str) -> Optional[str]:
     if not candidate or _WEATHER_INTENT_RE.fullmatch(candidate):
         return None
     if len(candidate) < 2:
+        return None
+    # "home"/"here"/etc. are not geocodable places — they mean the default
+    # location. Return None so the caller falls back to Woodstock, IL instead
+    # of geocoding "home" to Homyel, Belarus.
+    if candidate.casefold() in _HOME_ALIASES:
         return None
     return candidate
 
@@ -252,6 +275,12 @@ def answer_weather(text: str, explicit_location: Optional[str] = None) -> str:
     """
     try:
         place = (explicit_location or "").strip() or extract_location(text)
+
+        # Canonical guard: "home"/"here"/etc. (from an explicit `/weather home`
+        # arg OR from extraction) are NOT geocodable places — they mean the
+        # default location. Without this, "home" geocodes to Homyel, Belarus.
+        if place and place.casefold() in _HOME_ALIASES:
+            place = None
 
         if place:
             geo = geocode(place)

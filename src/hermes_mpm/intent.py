@@ -87,6 +87,13 @@ def extract_location(text: str) -> Optional[str]:
     candidate = _TRAILING_NOISE_RE.sub("", m.group(1).strip()).strip(" .,'-")
     if not candidate or _WEATHER_INTENT_RE.fullmatch(candidate) or len(candidate) < 2:
         return None
+    # "home"/"here"/etc. are not geocodable places — they mean the default
+    # location (Woodstock, IL). Return None so the /weather rewrite carries no
+    # bogus location and weather_core falls back to the default.
+    from . import weather_core
+
+    if candidate.casefold() in weather_core._HOME_ALIASES:
+        return None
     return candidate
 
 
