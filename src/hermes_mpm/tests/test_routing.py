@@ -82,8 +82,10 @@ def test_tui_and_dashboard_route_like_telegram():
 
 
 def test_handler_returns_complete_bundle(monkeypatch):
+    # Explicitly opt in to tier-routing (follow_default_model=False) so this
+    # test exercises the swap-bundle path regardless of the new default.
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test-123")
-    handler = routing.make_pre_llm_call_handler({})
+    handler = routing.make_pre_llm_call_handler({"follow_default_model": False})
 
     bundle = handler(
         user_message="implement a feature",
@@ -122,10 +124,13 @@ def test_handler_user_pin_flag_beats_tier_model(monkeypatch):
     short-circuit, the pinned model (strong tier = glm-5.2) is paired with a
     message that routes to a DIFFERENT tier (main): without the flag routing
     overrides to main; with the flag it defers.
+
+    Uses follow_default_model=False to test the opt-in tier-routing path where
+    the _user_model_pin flag distinction is meaningful.
     """
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test-123")
     # glm-5.2 IS the strong tier model → it lives in known_models.
-    cfg = {"tiers": {"strong": {"model": "glm-5.2"}}}
+    cfg = {"tiers": {"strong": {"model": "glm-5.2"}}, "follow_default_model": False}
     handler = routing.make_pre_llm_call_handler(cfg)
 
     class _Agent:
@@ -311,3 +316,99 @@ def test_tier_same_host_base_url_override_keeps_shared_key(monkeypatch):
     assert strong is not None
     assert strong["base_url"] == "https://openrouter.ai/api/v1/beta"
     assert strong["api_key"] == "sk-or-shared"
+
+
+# ── follow_default_model tests ────────────────────────────────────────────────
+
+
+def test_follow_default_model_is_default_and_defers(monkeypatch):
+    """follow_default_model defaults True: with a live current_model the handler
+    must return None (defer), not a swap bundle.
+
+    RED-GREEN target: the old code (no follow_default_model flag) returns a swap
+    bundle for an engineering message when the live model is a known tier model
+    (deepseek/deepseek-v4-flash = TIER_MAIN, up-routed to TIER_STRONG); the new
+    code must return None unconditionally when follow_default_model is true
+    (the default). This test FAILS against the pre-change code (returns a dict)
+    and PASSES after the change (returns None).
+    """
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test-123")
+    # No follow_default_model key → defaults to True.
+    handler = routing.make_pre_llm_call_handler({})
+
+    # deepseek/deepseek-v4-flash is TIER_MAIN (a known tier model), so the old
+    # secondary heuristic does NOT defer it — it proceeds to classify + swap.
+    # The new code must short-circuit before classify and return None.
+    out = handler(
+        user_message="implement a retry backoff mechanism",  # engineering → would tier-route
+        platform="telegram",
+        model="deepseek/deepseek-v4-flash",
+    )
+    # Must defer — inherit whatever is running, never swap.
+    assert out is None, (
+        "follow_default_model=True (default): handler must defer to the live model, "
+        f"but returned: {out!r}"
+    )
+
+
+def test_follow_default_model_defers_for_known_tier_model(monkeypatch):
+    """Even when the live model IS a known tier model, follow_default_model=True
+    defers unconditionally (deferral is not gated on the idempotent check).
+    """
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test-123")
+    handler = routing.make_pre_llm_call_handler({})  # follow_default_model=True by default
+
+    # deepseek/deepseek-v4-flash is TIER_MAIN — a known tier model.
+    out = handler(
+        user_message="implement a feature",
+        platform="telegram",
+        model="deepseek/deepseek-v4-flash",
+    )
+    assert out is None, (
+        "follow_default_model=True must defer even when the live model matches a tier"
+    )
+
+
+def test_follow_default_model_false_restores_tier_routing(monkeypatch):
+    """follow_default_model=False: the opt-in tier-routing path still works —
+    an engineering message with a non-tier live model returns the swap bundle.
+    """
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test-123")
+    handler = routing.make_pre_llm_call_handler({"follow_default_model": False})
+
+    out = handler(
+        user_message="implement a retry backoff mechanism",
+        platform="telegram",
+        model="deepseek/deepseek-v4-flash",  # TIER_MAIN → will be up-routed to TIER_STRONG
+    )
+    assert out is not None, "follow_default_model=False must tier-route the request"
+    assert out["model"] == routing.DEFAULT_TIERS[TIER_STRONG]["model"]
+    assert out["api_key"] == "sk-test-123"
+
+
+def test_follow_default_model_true_early_outs_still_hold(monkeypatch):
+    """Existing early-outs (empty text, platform opt-out, _user_model_pin) still
+    return None even when follow_default_model=True, i.e. they are not bypassed.
+    """
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-test-123")
+    handler = routing.make_pre_llm_call_handler({})  # follow_default_model=True by default
+
+    # Empty text.
+    assert handler(user_message="", platform="telegram", model="glm-5.2") is None
+
+    # Platform opted out (cli).
+    assert handler(user_message="implement x", platform="cli", model="glm-5.2") is None
+
+    # _user_model_pin set on agent.
+    class _Agent:
+        _user_model_pin = True
+
+    assert (
+        handler(
+            user_message="implement x",
+            platform="telegram",
+            model="glm-5.2",
+            agent=_Agent(),
+        )
+        is None
+    )

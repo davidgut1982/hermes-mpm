@@ -18,6 +18,14 @@ kwargs, classifies the request, resolves the tier's provider bundle, and RETURNS
 an operator's manual ``/model`` pin (a live model the tiers would never produce)
 by returning None.
 
+Default behaviour (``follow_default_model: true``): the handler DEFERS to
+whatever model is currently running — it returns None and lets the engine use
+the operator's active default. This is claude-mpm parity: switching the global
+model for credits (e.g. from deepseek-v4-flash to glm-5.2) is never silently
+undone by the routing plugin. Opt in to cost-tiering by setting
+``follow_default_model: false`` in the hermes_mpm config block; that restores
+the classify→resolve_tier_override→swap-bundle path.
+
 Test: ``classify("is plex up?", "telegram")`` -> ("interactive_simple",
 "cheap_workhorse"); ``classify("implement retry backoff", "telegram")`` ->
 ("engineering", "strong"); ``classify("x", "cron")`` -> background/free; the
@@ -382,19 +390,32 @@ def make_pre_llm_call_handler(
     unit-testable. Running on ``pre_llm_call`` (not ``pre_gateway_dispatch``)
     means the SAME handler routes every surface — gateway, TUI, dashboard — with
     no gateway-internal coupling (no session-override map, no agent eviction).
-    What: Returns ``handler(**kw)`` that reads ``user_message``/``platform``/
-    ``model``/``agent`` from kwargs, gates by platform, defers to an operator's
-    manual ``/model`` pin (the durable ``agent._user_model_pin`` flag the
-    surface sets, with a name heuristic as fallback — so a pin survives even
-    when the pinned model equals a tier model), classifies the request,
-    resolves the tier bundle, and RETURNS
-    ``{model, provider, api_key, base_url, api_mode}`` — or None to defer. The
-    engine applies the bundle via switch_model. Any error is logged and
-    swallowed (returns None → the turn proceeds on the profile model).
-    Test: build with a fake config + OPENROUTER_API_KEY; assert the returned
-    bundle for an engineering message, and None for a manual pin / cli / no-key.
+
+    Default mode — ``follow_default_model: true`` (claude-mpm parity):
+    The handler DEFERS to whatever model is currently running. When a live
+    ``current_model`` is present the handler returns None unconditionally (after
+    the existing early-outs: empty text, platform opt-out, ``_user_model_pin``).
+    Switching the operator's global model for credits (e.g. to ``glm-5.2``) is
+    therefore never silently undone by this plugin. ``DEFAULT_TIERS``,
+    ``resolve_tier_override``, and ``classify`` are preserved for the CLI/
+    metadata path and for the opt-in tier-routing mode.
+
+    Opt-in tier-routing — ``follow_default_model: false``:
+    Restores the original behaviour: the handler classifies the request, resolves
+    the tier bundle, and RETURNS ``{model, provider, api_key, base_url,
+    api_mode}`` so the engine swaps the model. It defers to an operator's manual
+    ``/model`` pin (the durable ``agent._user_model_pin`` flag, with a name
+    heuristic as fallback).
+
+    Any error is logged and swallowed in both modes (returns None → the turn
+    proceeds on the profile model).
+    Test: build with a fake config + OPENROUTER_API_KEY; with follow_default_model
+    true (default), assert the handler returns None for any live model; with
+    follow_default_model false, assert the returned bundle for an engineering
+    message, and None for a manual pin / cli / no-key.
     """
     cfg = config or {}
+    follow_default_model: bool = cfg.get("follow_default_model", True)
     profile_tier_map = cfg.get("profile_tier_map") or DEFAULT_PROFILE_TIER_MAP
     thresholds = cfg.get("thresholds") or DEFAULT_THRESHOLDS
     complexity_keywords = cfg.get("complexity_keywords") or DEFAULT_COMPLEXITY_KEYWORDS
@@ -431,6 +452,19 @@ def make_pre_llm_call_handler(
                 )
                 return None
 
+            # follow_default_model mode (default=True, claude-mpm parity):
+            # defer unconditionally to whatever model is currently running.
+            # The operator's active default is never silently swapped out.
+            if follow_default_model:
+                if current_model:
+                    logger.debug(
+                        "hermes-mpm routing: follow_default_model=True; "
+                        "deferring to live model %r",
+                        current_model,
+                    )
+                return None
+
+            # Opt-in tier-routing path (follow_default_model=False):
             # Secondary heuristic (no agent flag available, e.g. older engine or
             # a surface that doesn't set it): if the live model is one the tiers
             # would never produce, treat it as an operator pin and defer.
