@@ -22,7 +22,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import cli, intent, orchestrator, routing, runs_db
+from . import cli, intent, lore_gate, orchestrator, routing, runs_db
 from . import pipeline as mpm_pipeline
 
 logger = logging.getLogger("hermes_mpm")
@@ -1102,6 +1102,17 @@ def register(ctx) -> None:
     except Exception as exc:
         logger.debug("hermes-mpm: AXI cheatsheet hook skipped: %s", exc)
 
+    # 2e) Lore Gate — automatic knowledge grounding. Before every LLM call,
+    #     searches Lore for relevant entries and injects them as context.
+    #     This makes knowledge grounding DETERMINISTIC (the system searches,
+    #     not the model choosing to search). Fires on both parent and subagent
+    #     turns — subagents are the biggest gap (they currently get zero Lore
+    #     context). Zero extra LLM calls; the search is a subprocess.
+    try:
+        ctx.register_hook("pre_llm_call", lore_gate.make_lore_gate_handler(cfg))
+    except Exception as exc:
+        logger.debug("hermes-mpm: lore gate hook skipped: %s", exc)
+
     # 2b) Intent slash commands the rewrites resolve to (no LLM).
     for _name, _handler, _desc, _hint in (
         (
@@ -1238,6 +1249,6 @@ def register(ctx) -> None:
         logger.error("hermes-mpm: review gate registration failed: %s", exc)
 
     logger.info(
-        "hermes-mpm registered: mpm CLI + pre_llm_call (routing+intent) "
+        "hermes-mpm registered: mpm CLI + pre_llm_call (routing+intent+lore_gate) "
         "+ decompose_hint + axi_cheatsheet + orchestrate tool + skill"
     )
