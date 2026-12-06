@@ -47,27 +47,32 @@ _TOOLSETS_FIELD = "toolsets"
 
 
 def _resolve_system_prompt(prof: Dict[str, Any], name: str) -> Optional[str]:
-    """Resolve a profile's system prompt to literal text, or None.
+    """Resolve a profile's system prompt to literal non-empty text, or None.
 
     Why: shipped profiles use ``system_prompt_file`` (a path); some use inline
     ``system_prompt``. The core override key is ``ephemeral_system_prompt``,
-    which needs literal text.
-    What: returns inline ``system_prompt`` if present, else reads
-    ``system_prompt_file`` (expanding ~/$VARS); returns None on neither / read
-    error (logged) so a bad path degrades to the default child prompt rather
-    than breaking delegation.
-    Test: inline -> text; file path -> file contents; missing -> None.
+    which needs literal text. A bad/empty prompt source must degrade ONLY the
+    prompt (fall back to the child's default), never discard the whole profile.
+    What: returns inline ``system_prompt`` if non-empty, else reads
+    ``system_prompt_file`` (expanding ~/$VARS). Returns None on: neither field,
+    a read error (missing path OR non-UTF-8 bytes), or empty/whitespace-only
+    content — each logged. Critically, it catches both OSError AND
+    UnicodeDecodeError (a ValueError subclass ``read_text`` raises on non-UTF-8
+    bytes) so a corrupt file degrades the prompt here instead of escaping to
+    the caller's blanket handler and dropping every override.
+    Test: inline -> text; valid file -> contents; empty/whitespace file ->
+    None; missing/non-UTF-8 file -> None (no exception escapes).
     """
     inline = prof.get("system_prompt")
-    if isinstance(inline, str) and inline:
+    if isinstance(inline, str) and inline.strip():
         return inline
     spf = prof.get("system_prompt_file")
     if not spf:
         return None
     try:
         path = Path(os.path.expanduser(os.path.expandvars(str(spf))))
-        return path.read_text(encoding="utf-8")
-    except OSError as exc:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
         logger.warning(
             "hermes_mpm.pre_child_build: cannot read system_prompt_file %r for "
             "profile %r (%s); leaving child prompt unchanged",
@@ -76,6 +81,17 @@ def _resolve_system_prompt(prof: Dict[str, Any], name: str) -> Optional[str]:
             exc,
         )
         return None
+    if not text.strip():
+        # Empty / whitespace-only file: match the inline-empty behaviour and
+        # fall back to the child's default prompt rather than blanking it.
+        logger.warning(
+            "hermes_mpm.pre_child_build: system_prompt_file %r for profile %r "
+            "is empty; leaving child prompt unchanged",
+            spf,
+            name,
+        )
+        return None
+    return text
 
 
 def _build_overrides(name: str) -> Optional[Dict[str, Any]]:

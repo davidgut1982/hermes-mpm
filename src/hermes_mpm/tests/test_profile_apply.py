@@ -190,6 +190,56 @@ def test_profile_without_toolsets_does_not_override_toolsets(hook, monkeypatch):
     assert out["model"] == "some/model"
 
 
+def test_non_utf8_prompt_file_degrades_prompt_only(hook, tmp_path, monkeypatch):
+    """A non-UTF-8 system_prompt_file degrades ONLY the prompt, not all overrides.
+
+    Why: review F1 — read_text(encoding="utf-8") raises UnicodeDecodeError (a
+    ValueError), which must be caught in _resolve_system_prompt so it does not
+    escape and cause the blanket handler to drop model/toolsets too.
+    What: write raw non-UTF-8 bytes to the prompt file, stub a profile with a
+    model + that file; assert the override dict still has the model and simply
+    omits ephemeral_system_prompt.
+    Test: this assertion.
+    """
+    bad = tmp_path / "bad.md"
+    bad.write_bytes(b"\xff\xfe\x00bad bytes")  # invalid UTF-8
+
+    def fake_get_profile(nm):
+        return {"model": "safe/model", "system_prompt_file": str(bad)}
+
+    monkeypatch.setattr(profile_apply.profiles, "get_profile", fake_get_profile)
+    monkeypatch.setattr(profile_apply.profiles, "list_archetypes", lambda: ["bad"])
+
+    out = hook(goal="do x", task_spec={"profile": "bad"}, enabled_toolsets=["terminal"])
+    assert out is not None, "non-UTF-8 prompt must not wipe out the whole override"
+    assert out["model"] == "safe/model", out
+    assert "ephemeral_system_prompt" not in out, "unreadable prompt must be omitted, not empty"
+
+
+def test_empty_prompt_file_omits_prompt(hook, tmp_path, monkeypatch):
+    """An empty/whitespace-only prompt file omits ephemeral_system_prompt.
+
+    Why: review F2 — a blank file must fall back to the child default prompt,
+    not replace it with "" (which core would honour via `is not None`).
+    What: write a whitespace-only file; assert model survives and prompt is
+    omitted.
+    Test: this assertion.
+    """
+    blank = tmp_path / "blank.md"
+    blank.write_text("   \n\t\n", encoding="utf-8")
+
+    def fake_get_profile(nm):
+        return {"model": "safe/model", "system_prompt_file": str(blank)}
+
+    monkeypatch.setattr(profile_apply.profiles, "get_profile", fake_get_profile)
+    monkeypatch.setattr(profile_apply.profiles, "list_archetypes", lambda: ["blank"])
+
+    out = hook(goal="do x", task_spec={"profile": "blank"}, enabled_toolsets=["terminal"])
+    assert out is not None
+    assert out["model"] == "safe/model"
+    assert "ephemeral_system_prompt" not in out, "empty prompt file must be omitted"
+
+
 def test_hook_name_set(hook):
     """The callback carries a stable __name__ for logging/debugging.
 
