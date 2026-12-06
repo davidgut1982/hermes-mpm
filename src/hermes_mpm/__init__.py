@@ -1142,6 +1142,19 @@ def register(ctx) -> None:
         ctx.register_middleware("tool_request", _make_delegate_profile_injector())
     except Exception as exc:  # noqa: BLE001
         logger.debug("hermes_mpm: profile injector registration failed: %s", exc)
+    # E2 (profile= delegation) — construction-time application. The injector
+    # above STAMPS a profile name onto the delegate_task call; this hook READS
+    # that name at child-build time (via the generic core pre_child_build seam)
+    # and applies the profile's toolsets/model/provider/max_iterations/system
+    # prompt to the child. Together they replace the old core delegate_tool.py
+    # edit so it can be dropped from deploy branches (hermes-prod#4). No-op on
+    # a core without the pre_child_build seam (register_hook just stores it).
+    try:
+        from . import profile_apply  # noqa: PLC0415
+
+        ctx.register_hook("pre_child_build", profile_apply.make_pre_child_build_hook())
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("hermes_mpm: pre_child_build hook registration failed: %s", exc)
     try:
         ctx.register_tool(
             name=orchestrator.TOOL_NAME,
