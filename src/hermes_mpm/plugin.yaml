@@ -14,6 +14,8 @@ description: >-
 author: hermes-mpm
 entry_point: register
 config_namespace: hermes_mpm
+python_dependencies:
+  - "PyYAML>=6.0,<7"
 provides_cli_commands:
   - mpm
 provides_tools:
