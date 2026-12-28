@@ -389,6 +389,12 @@ def handle(args: Dict[str, Any], **_kwargs) -> str:
     # error — it must fall back to the ctx.dispatch_tool path instead.
     _reg = None
     _parent_agent = current_agent()  # Finding 3: per-context agent, never stale
+    if _parent_agent is None:  # stock v1.1.1 passes no agent= to pre_llm_call
+        try:
+            from agent.subagent_lifecycle import get_active_subagent_parent  # noqa: PLC0415
+            _parent_agent = get_active_subagent_parent()
+        except ImportError:
+            pass
     if _parent_agent is not None:
         try:
             from tools.registry import registry as _reg  # noqa: PLC0415
