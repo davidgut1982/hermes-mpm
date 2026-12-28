@@ -262,7 +262,7 @@ def _build_tasks(subtasks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     tasks: List[Dict[str, Any]] = []
     for st in subtasks:
         task: Dict[str, Any] = {
-            "profile": st["profile"].strip(),
+            "option": st["profile"].strip(),  # model_map delegation backend
             "goal": st["goal"].strip(),
             "role": LEAF_ROLE,
         }

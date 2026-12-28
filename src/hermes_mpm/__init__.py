@@ -910,7 +910,7 @@ def _make_delegate_profile_injector():
                 for task in tasks:
                     if not isinstance(task, dict):
                         continue
-                    existing = (task.get("profile") or "").strip()
+                    existing = (task.get("option") or "").strip()
                     if existing:
                         continue  # already set -- respect it
                     # FIX 1: strip() so a bare single-word goal never introduces
@@ -928,7 +928,7 @@ def _make_delegate_profile_injector():
                         goal_text,
                     )
                     if inferred:
-                        task["profile"] = inferred
+                        task["option"] = inferred
                         mutated = True
                 return {"args": args} if mutated else None
 
