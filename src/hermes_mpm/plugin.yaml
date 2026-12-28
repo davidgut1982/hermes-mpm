@@ -33,5 +33,12 @@ provides_commands:
   - svcstatus
 provides_hooks:
   - pre_llm_call
+  - post_api_request
+  - post_tool_call
+  - pre_tool_call
+  - subagent_start
+  - subagent_stop
+provides_middleware:
+  - tool_request
 provides_skills:
   - pm_orchestrator
