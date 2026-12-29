@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "hermes-mpm"
 version = "1.0.0"
-description = "Multi-agent profile management (MPM) plugin for Hermes Agent — tiered routing, parallel orchestrator, intent fast-paths."
+description = "Multi-agent profile management (MPM) plugin for Hermes Agent — subagent routing, parallel orchestrator, review gate."
 readme = "README.md"
 requires-python = ">=3.13"
 authors = [{ name = "hermes-mpm" }]

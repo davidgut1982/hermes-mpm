@@ -60,8 +60,11 @@ delegation:
 - A task with no `option` runs on the parent's model and tools, unless you set
   `delegation.backends.model_map.default`.
 - A toolset name the host does not know is dropped without a warning.
-- A child only gets toolsets the parent session has too. An option whose
-  toolsets the session lacks entirely is refused.
+- If a matched option cannot start (its toolsets are not available to the
+  session, or its provider has no API key), the plugin leaves the call as it
+  was and logs a warning naming the option and the reason. If that option is
+  named on a task, or in `hermes_mpm_orchestrate`, the host refuses the task.
+  A child only gets toolsets the parent session has too.
 - An `option` outside `tasks` is ignored by the host; the plugin rewrites a
   single-`goal` call into a one-entry `tasks` list when it routes it.
 
