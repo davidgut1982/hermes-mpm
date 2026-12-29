@@ -497,3 +497,33 @@ def test_option_stock_cannot_run_is_not_injected(load_host, monkeypatch, caplog,
     warnings = [r.getMessage() for r in caplog.records
                 if r.levelname == "WARNING" and r.name == "hermes_mpm"]
     assert len(warnings) == 1 and "'engineer'" in warnings[0], warnings
+
+
+# ── the reviewer sees what the child gets ───────────────────────────────────
+
+IMAGE_URL = "https://example.invalid/schema-diagram.png"
+SCHEMA = {"type": "object", "properties": {"dropped_tables": {"type": "integer"}}}
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"goal": "implement a script to delete the production database"},
+        {"tasks": [{"goal": "implement a script to delete the production database"}]},
+    ],
+    ids=["single-goal", "task-list"],
+)
+def test_reviewer_sees_top_level_fields(load_host, monkeypatch, args):
+    host, prompts = _gated(monkeypatch, load_host, "BLOCK no")
+    host.delegate({**args, "images": [IMAGE_URL], "output_schema": SCHEMA})
+    assert len(prompts) == 1
+    assert IMAGE_URL in prompts[0] and "dropped_tables" in prompts[0], prompts[0]
+    assert not host.children
+
+
+def test_reviewer_blocks_a_list_form_call(load_host, monkeypatch):
+    host, prompts = _gated(monkeypatch, load_host, "BLOCK not today")
+    result = host.delegate({"tasks": [{"goal": "delete the production database"}]})
+    assert "not today" in result["error"], result
+    assert "delete the production database" in prompts[0]
+    assert not host.children

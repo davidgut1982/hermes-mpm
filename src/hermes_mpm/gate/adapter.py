@@ -149,7 +149,10 @@ class ReviewGateAdapter:
 
         tasks = args.get("tasks")
         if isinstance(tasks, list) and tasks:
-            verdict = self._review_batch(tasks)
+            # Fields beside ``tasks`` (images, output_schema, ...) can reach the
+            # child too, so every task is reviewed together with them.
+            shared = {k: v for k, v in args.items() if k != "tasks"}
+            verdict = self._review_batch(tasks, shared)
         else:
             verdict = self._review_one(args)
 
@@ -165,7 +168,7 @@ class ReviewGateAdapter:
             logger.warning("hermes-mpm gate: reviewer call failed: %s", exc)
             return parse_verdict(None, error=str(exc))
 
-    def _review_batch(self, tasks: list) -> Verdict:
+    def _review_batch(self, tasks: list, shared: dict) -> Verdict:
         """Review each task independently; any block -> whole call blocks."""
         all_constraints: list[str] = []
         block_reasons: list[str] = []
@@ -173,6 +176,7 @@ class ReviewGateAdapter:
 
         for task in tasks:
             task_args = task if isinstance(task, dict) else {"goal": str(task)}
+            task_args = {**shared, **task_args}
             v = self._review_one(task_args)
             if v.decision == "block":
                 block_reasons.append(v.reason)
