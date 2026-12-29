@@ -269,21 +269,16 @@ def test_ambiguous_fetch_and_codebase_returns_none(injector):
 # ── _DECOMPOSE_HINT additions (CHANGE 3) ─────────────────────────────────────
 
 
-def test_decompose_hint_mentions_delegate_task_profile_requirement():
-    """_DECOMPOSE_HINT must explicitly tell the model to set profile on delegate_task.
+def test_decompose_hint_mentions_delegate_task_option():
+    """_DECOMPOSE_HINT must tell the model to set `option` on direct delegate_task calls.
 
-    Why: The model uses raw delegate_task and ignores the profile parameter. The hint
-    must now explicitly say: if you call delegate_task directly, you MUST set profile.
-    Test: assert 'delegate_task' and 'profile' appear together in _DECOMPOSE_HINT.
+    Why: stock reads `option` on each `tasks` entry; a `profile` there is refused.
+    Test: assert delegate_task, `option` and `tasks` appear in the hint.
     """
     hint = hermes_mpm._DECOMPOSE_HINT
-    assert "delegate_task" in hint, (
-        "_DECOMPOSE_HINT must mention 'delegate_task' to cover the direct-call path"
-    )
-    # The hint must also tell the model about the specialist replacement being expected
-    assert "EXPECTED" in hint or "expected" in hint.lower(), (
-        "_DECOMPOSE_HINT must reassure the model that profile replacement is expected"
-    )
+    assert "delegate_task" in hint
+    assert "`option`" in hint and "`tasks`" in hint
+    assert "set `profile`" not in hint
 
 
 def test_decompose_hint_calendar_routing():
@@ -302,9 +297,6 @@ def test_decompose_hint_fetch_extract_routing():
     )
 
 
-def test_decompose_hint_never_delegate_without_profile():
-    """_DECOMPOSE_HINT must contain the no-profile-omission directive."""
-    hint = hermes_mpm._DECOMPOSE_HINT
-    assert "Never delegate substantive work without a profile" in hint, (
-        "_DECOMPOSE_HINT must contain the explicit no-profile-omission directive"
-    )
+def test_decompose_hint_never_delegate_without_option():
+    """_DECOMPOSE_HINT must discourage unrouted delegation."""
+    assert "never delegate substantive work without one" in hermes_mpm._DECOMPOSE_HINT

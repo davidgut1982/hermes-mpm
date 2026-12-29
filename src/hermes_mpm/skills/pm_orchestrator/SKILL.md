@@ -38,9 +38,9 @@ Match the execution mechanism to the task:
 
 | Situation | Mechanism | Why |
 |-----------|-----------|-----|
-| Deterministic single-step op (is X running, service status, disk, logs, cluster health, time/date, weather) | **Handle directly** — call the one tool / let the intent fast-path answer | No judgment needed; delegating wastes a whole agent. Never KB-search first. |
+| Deterministic single-step op (is X running, service status, disk, logs, cluster health, time/date, weather) | **Handle directly** — call the one tool | No judgment needed; delegating wastes a whole agent. Never KB-search first. |
 | **Several** independent judgment subtasks that can run at once (review these 3 PRs, investigate these 4 services, summarize these 5 docs) | **`hermes_mpm_orchestrate`** | One batched call fans them out IN PARALLEL via the native ThreadPoolExecutor instead of N serial delegations. |
-| **One** reasoning/judgment task (debug + propose a fix, design a module, multi-step investigation) | **`delegate_task`** directly with a structured goal | Single child; orchestrate adds nothing for N=1. |
+| **One** reasoning/judgment task (debug + propose a fix, design a module, multi-step investigation) | **`delegate_task`** with one `tasks` entry: a structured `goal` and the matching `option` | Single child; orchestrate adds nothing for N=1. |
 
 Rule of thumb: **2+ parallelizable judgment subtasks → orchestrate; 1 →
 delegate; 0 (pure deterministic op) → handle directly.**
@@ -50,8 +50,9 @@ delegate; 0 (pure deterministic op) → handle directly.**
 1. **DECOMPOSE** — break the goal into independent subtasks. Each must be able
    to run without waiting on another (no data dependency between them). If
    subtask B needs A's output, they are NOT parallel — run A, then B.
-2. **ASSIGN** — give each subtask the profile whose toolsets + tier fit it
-   (cheap profile for bulk/classification, strong profile for engineering).
+2. **ASSIGN** — give each subtask the profile whose model and toolsets fit it
+   (cheap for bulk/classification, strong for engineering). A profile is the
+   name of a configured delegation option; other names are refused.
 3. **BATCH** — call `hermes_mpm_orchestrate({goal, subtasks: [{profile, goal,
    context?}, ...]})` ONCE. It issues a single batched `delegate_task` so all
    subtasks run concurrently. Do not loop calling it per subtask — that
@@ -73,12 +74,17 @@ hermes_mpm_orchestrate({
 })
 ```
 
-## Archetypes
+## Delegation options
 
-The shipped archetypes are listed by `hermes mpm list-profiles`. Pick the one
-whose toolsets and model tier fit the step (local flash for cheap deterministic
-work, cloud reasoning for hard judgment). Routing pins the model tier per
-request automatically — you choose the *profile*, routing chooses the *model*.
+The names you can use are the options under
+`delegation.backends.model_map.options`. The `hermes_mpm_orchestrate` `profile`
+enum and the `delegate_task` `option` enum list them. Each option carries its own
+model, standing instructions and toolsets, so choosing the option chooses all
+three. On `delegate_task`, set `option` on each entry of `tasks` (a top-level
+`option` is ignored); leave it out if no option fits.
+
+`hermes mpm list-profiles` lists the plugin's bundled archetypes. These are a
+starting point for writing options, not names you can delegate to by themselves.
 
 ## Coding discipline (7-stage)
 
