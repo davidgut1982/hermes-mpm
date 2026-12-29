@@ -199,7 +199,9 @@ def test_time_and_weather_commands_answer(load_host, monkeypatch):
 # ── pre_llm_call ────────────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("message", ["what time is it", "please implement the retry helper for the nightly job"])
+@pytest.mark.parametrize(
+    "message", ["what time is it", "please implement the retry helper for the nightly job"]
+)
 def test_pre_llm_call_returns_only_what_stock_honours(load_host, message):
     load_host(mpm={"follow_default_model": False})
     results = plugins.invoke_hook(

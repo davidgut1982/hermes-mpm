@@ -697,7 +697,8 @@ def _make_delegate_profile_injector():
     run on the parent's model and tools instead of a specialist's.
     What: Returns cb(tool_name, args, **kwargs). When exactly one keyword profile
     matches the goal AND the host has a model_map option of that name that it
-    can actually start, sets ``option`` on the task; a single-``goal`` call is rewritten to a one-entry
+    can actually start, sets ``option`` on the task; a single-``goal`` call is
+    rewritten to a one-entry
     ``tasks`` list, because stock reads ``option`` only there. Returns
     {"args": new_args} on a change, else None.
     Test: with option "engineer" configured, {"goal": "implement x"} ->
