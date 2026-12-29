@@ -446,3 +446,20 @@ def test_example_config_arms_the_gate_and_offers_its_options(load_host, monkeypa
     expected = [o["name"] for o in config["delegation"]["backends"]["model_map"]["options"]]
     assert stock.configured_options() == expected
     assert not host.children
+
+
+@pytest.mark.parametrize(
+    ("name", "args", "payload", "expected"),
+    [
+        ("diskfree", "", {"filesystems": [{"mount": "/", "total_gb": 10, "used_gb": 4}]},
+         "6.0 GB free of 10.0 GB"),
+        ("svcstatus", "gateway", {"active": "active", "sub_state": "running"}, "running"),
+    ],
+)
+def test_cluster_commands_render_the_reply(load_host, monkeypatch, name, args, payload, expected):
+    load_host()
+    handler = plugins.get_plugin_command_handler(name)
+    package = handler.__module__.rsplit(".", 1)[0]
+    client = importlib.import_module(f"{package}.cluster_ops_client")
+    monkeypatch.setattr(client, "call_tool", lambda tool, arguments: payload)
+    assert expected in handler(args)
