@@ -20,12 +20,18 @@ from unittest.mock import patch
 import pytest
 
 import hermes_mpm
-from hermes_mpm import orchestrator
+from hermes_mpm import orchestrator, profiles, stock
 from hermes_mpm.gate import adapter as gate_adapter
 from hermes_mpm.gate.verdict import Verdict
 
 
 # ── FIX 1: hint_hook async-completion guard ──────────────────────────────────
+
+
+@pytest.fixture(autouse=True)
+def every_archetype_configured(monkeypatch):
+    """Stand in for the host; the host-backed check is in test_contract_stock.py."""
+    monkeypatch.setattr(stock, "configured_options", profiles.list_archetypes)
 
 
 @pytest.fixture(autouse=True)

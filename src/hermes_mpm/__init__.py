@@ -1151,7 +1151,7 @@ def register(ctx) -> None:
         ctx.register_tool(
             name=orchestrator.TOOL_NAME,
             toolset=orchestrator.TOOLSET_NAME,
-            schema=orchestrator.ORCHESTRATE_SCHEMA,
+            schema=orchestrator.schema_for(stock.settings_option_names()),
             handler=orchestrator.handle,
             description=(
                 "Fan out caller-supplied subtasks to agent profiles IN PARALLEL "

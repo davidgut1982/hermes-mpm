@@ -19,9 +19,15 @@ from unittest.mock import patch
 
 import pytest
 
-from hermes_mpm import orchestrator
+from hermes_mpm import orchestrator, profiles, stock
 from hermes_mpm.gate import adapter as gate_adapter
 from hermes_mpm.gate.verdict import Verdict
+
+
+@pytest.fixture(autouse=True)
+def every_archetype_configured(monkeypatch):
+    """Stand in for the host; the host-backed check is in test_contract_stock.py."""
+    monkeypatch.setattr(stock, "configured_options", profiles.list_archetypes)
 
 
 @pytest.fixture(autouse=True)
@@ -106,13 +112,13 @@ def test_valid_builds_batched_delegate_payload():
     tasks = args["tasks"]
     assert len(tasks) == 2
     assert tasks[0] == {
-        "profile": "ops",
+        "option": "ops",
         "goal": "check plex",
         "role": "leaf",
         "context": "host plex",
     }
     # Second task carries no context key (omitted, not empty).
-    assert tasks[1] == {"profile": "engineer", "goal": "review the patch", "role": "leaf"}
+    assert tasks[1] == {"option": "engineer", "goal": "review the patch", "role": "leaf"}
     # Aggregated result passed through.
     assert json.loads(result) == {"results": ["a", "b"]}
 

@@ -21,13 +21,14 @@ and assert the payload shape). See test_orchestrator.py.
 from __future__ import annotations
 
 import contextvars
+import copy
 import hashlib
 import json
 import logging
 import time
 from typing import Any, Dict, List, Optional
 
-from . import profiles
+from . import profiles, stock
 from .gate import adapter as gate_adapter
 
 logger = logging.getLogger("hermes_mpm.orchestrator")
@@ -127,13 +128,13 @@ ORCHESTRATE_SCHEMA: Dict[str, Any] = {
     # or the model sees an empty schema and refuses to call the tool.
     "name": TOOL_NAME,
     "description": (
-        "Delegate work to a specialist agent (archetype). Use this for ANY substantive task"
+        "Delegate work to a specialist agent. Use this for ANY substantive task"
         " -- research, code, ops, KB lookups, web search, files, mail, calendar, debugging"
-        " -- instead of doing it inline. Each subtask names a `profile`: the specialist"
-        " whose system prompt + tools are loaded for that child. Supply ONE subtask to"
-        " delegate a single specialist task, or 2+ INDEPENDENT subtasks to run them in"
-        " parallel (native ThreadPoolExecutor; total elapsed = about max(child_time))."
-        " Always pick the closest profile from the enum."
+        " -- instead of doing it inline. Each subtask names a `profile`: a configured"
+        " delegation option, which sets the model, instructions and toolsets that child"
+        " runs with. Supply ONE subtask to delegate a single specialist task, or 2+"
+        " INDEPENDENT subtasks to run them in parallel (total elapsed = about"
+        " max(child_time)). Always pick the closest profile from the enum."
     ),
     "parameters": {
         "type": "object",
@@ -155,15 +156,12 @@ ORCHESTRATE_SCHEMA: Dict[str, Any] = {
                         "profile": {
                             "type": "string",
                             "description": (
-                                "The specialist archetype for this subtask. Pick the closest:"
-                                " engineer=code/implement/refactor; debugger=diagnose"
-                                " failures/tracebacks; search=web/news/current/arxiv;"
-                                " kb=our knowledge base/notes/lore; ops=services/cluster/deploy;"
-                                " homelab=proxmox/prometheus; files=file ops/OCR;"
-                                " documents=document extraction; mail=email;"
-                                " calendar=scheduling; memory=recall;"
-                                " version-control=git/PRs; mcp-builder=build MCP servers;"
-                                " weather; receipts; dealfinder."
+                                "The configured delegation option for this subtask."
+                                " Pick the closest: engineer=code/implement/refactor;"
+                                " debugger=diagnose failures; search=web/news/current;"
+                                " kb=our knowledge base; ops=services/cluster/deploy;"
+                                " files=file ops/OCR; mail=email; calendar=scheduling."
+                                " Only names in the enum exist on this install."
                             ),
                         },
                         "goal": {
@@ -204,6 +202,24 @@ except Exception as exc:  # noqa: BLE001 - never let schema enrichment break imp
     logger.debug("hermes_mpm.orchestrator: profile enum population failed: %s", exc)
 
 
+def schema_for(options: List[str]) -> Dict[str, Any]:
+    """Return ORCHESTRATE_SCHEMA with ``profile`` limited to this install's options.
+
+    Why: the bundled archetype list offers names stock would refuse and omits
+    names the user added.
+    What: a copy whose profile enum is ``options``; the module constant is
+    returned unchanged when there are none.
+    Test: schema_for(["a"]) has enum ["a"] and leaves ORCHESTRATE_SCHEMA alone.
+    """
+    if not options:
+        return ORCHESTRATE_SCHEMA
+    schema = copy.deepcopy(ORCHESTRATE_SCHEMA)
+    schema["parameters"]["properties"]["subtasks"]["items"]["properties"]["profile"]["enum"] = (
+        list(options)
+    )
+    return schema
+
+
 def set_ctx(ctx) -> None:
     """Capture the plugin context so the tool handler can dispatch_tool.
 
@@ -222,7 +238,7 @@ def _validate(args: Dict[str, Any]) -> Optional[str]:
 
     Why: Fail fast with a clear message before spending any delegation.
     What: Requires a non-empty ``goal`` and a non-empty ``subtasks`` list where
-    every item has a ``profile`` (known archetype) and a ``goal``.
+    every item has a ``profile`` (configured delegation option) and a ``goal``.
     Test: empty subtasks -> message; unknown profile -> message naming it; valid
     -> None.
     """
@@ -234,7 +250,13 @@ def _validate(args: Dict[str, Any]) -> Optional[str]:
     if not isinstance(subtasks, list) or not subtasks:
         return "subtasks must be a non-empty list"
 
-    known = set(profiles.list_archetypes())
+    options = stock.configured_options()
+    if not options:
+        return (
+            "hermes_mpm_orchestrate needs `delegation.backend: model_map` with options "
+            "under delegation.backends.model_map.options (provided by the "
+            "advanced-delegation plugin). Use delegate_task instead."
+        )
     for i, st in enumerate(subtasks):
         if not isinstance(st, dict):
             return f"subtasks[{i}] must be an object"
@@ -244,8 +266,12 @@ def _validate(args: Dict[str, Any]) -> Optional[str]:
             return f"subtasks[{i}] missing 'profile'"
         if not sub_goal:
             return f"subtasks[{i}] missing 'goal'"
-        if prof not in known:
-            return f"subtasks[{i}] unknown profile '{prof}'"
+        if prof not in options:
+            return (
+                f"subtasks[{i}] profile '{prof}' is not a configured delegation option. "
+                f"Configured: {', '.join(options)}. Pick one, or add '{prof}' to "
+                "delegation.backends.model_map.options."
+            )
     return None
 
 

@@ -36,6 +36,29 @@ def configured_options() -> list[str]:
         return []
 
 
+def settings_option_names() -> list[str]:
+    """Return the option names written in config, for use at plugin load.
+
+    Why: the tool schema is built while plugins load, when the model_map provider
+    may not be registered yet, so ``configured_options`` cannot be relied on.
+    What: ``delegation.backends.model_map.options[].name`` in config order, or
+    empty when the backend is not model_map.
+    Test: configure two options and assert the registered enum lists both.
+    """
+    try:
+        from agent.subagents.config import _load_config
+
+        config = _load_config()
+        if config.get("backend") != BACKEND:
+            return []
+        options = config["backends"][BACKEND]["options"]
+        names = (str(o.get("name") or "").strip() for o in options if isinstance(o, dict))
+        return list(dict.fromkeys(filter(None, names)))
+    except Exception as exc:
+        logger.debug("hermes-mpm: cannot read delegation settings: %s", exc)
+        return []
+
+
 def is_valid_task(task: dict) -> bool:
     """Return whether stock's ``tasks=[...]`` form accepts this single task.
 

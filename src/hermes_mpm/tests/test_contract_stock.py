@@ -306,12 +306,24 @@ def test_orchestrate_fans_out_on_configured_options(load_host):
 
 
 def test_orchestrate_names_the_missing_option(load_host):
+    """Stock's own schema check refuses the call before the handler runs."""
     host = load_host()
     result = host.orchestrate(("debugger", "find why the build fails"))
-    assert result["error"].startswith("subtasks[0]"), result["error"]
     assert "debugger" in result["error"]
     assert all(name in result["error"] for name in OPTIONS)
     assert not host.children
+
+
+def test_orchestrate_handler_also_checks_configured_options(load_host):
+    """The handler's own check, for callers that skip schema validation."""
+    load_host()
+    from tools.registry import registry
+
+    handler = registry.get_entry("hermes_mpm_orchestrate").handler
+    subtask = {"profile": "debugger", "goal": "find why the build fails"}
+    error = json.loads(handler({"goal": "g", "subtasks": [subtask]}))["error"]
+    assert error.startswith("subtasks[0]") and "debugger" in error
+    assert all(name in error for name in OPTIONS)
 
 
 def test_orchestrate_explains_missing_model_map(load_host):
