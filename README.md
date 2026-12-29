@@ -60,6 +60,8 @@ delegation:
 - A task with no `option` runs on the parent's model and tools, unless you set
   `delegation.backends.model_map.default`.
 - A toolset name the host does not know is dropped without a warning.
+- A child only gets toolsets the parent session has too. An option whose
+  toolsets the session lacks entirely is refused.
 - An `option` outside `tasks` is ignored by the host; the plugin rewrites a
   single-`goal` call into a one-entry `tasks` list when it routes it.
 
