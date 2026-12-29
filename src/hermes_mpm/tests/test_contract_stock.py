@@ -199,7 +199,7 @@ def test_time_and_weather_commands_answer(load_host, monkeypatch):
 # ── pre_llm_call ────────────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("message", ["what time is it", "please implement the retry helper"])
+@pytest.mark.parametrize("message", ["what time is it", "please implement the retry helper for the nightly job"])
 def test_pre_llm_call_returns_only_what_stock_honours(load_host, message):
     load_host(mpm={"follow_default_model": False})
     results = plugins.invoke_hook(
@@ -208,6 +208,10 @@ def test_pre_llm_call_returns_only_what_stock_honours(load_host, message):
     )
     for result in results:
         assert set(result) <= {"context"}, f"stock ignores {set(result) - {'context'}}"
+    context = "\n".join(r["context"] for r in results)
+    assert "[AXI TOOLS" in context
+    # The orchestrator hint is withheld from very short messages.
+    assert ("[MPM] You are an orchestrator" in context) == (len(message.split()) > 6)
 
 
 def test_parent_hint_is_true_for_stock_delegate_task(load_host):
@@ -286,9 +290,22 @@ def test_goal_the_task_list_form_would_refuse_is_left_alone(load_host):
 
 def test_control_action_is_not_rewritten(load_host):
     host = load_host()
-    result = host.delegate({"action": "list", "goal": "implement the retry helper"})
+    seen = _args_seen_by_hooks()
+    args = {"action": "list", "goal": "implement the retry helper"}
+    result = host.delegate(args)
     assert "error" not in result, result
+    assert seen == [args]
     assert not host.children
+
+
+def test_rewrite_keeps_the_other_top_level_fields(load_host):
+    host = load_host()
+    seen = _args_seen_by_hooks()
+    other = {"images": ["https://example.invalid/a.png"], "output_schema": {"type": "object"},
+             "max_iterations": 3, "fail_fast": True}
+    host.delegate({"goal": "implement the retry helper", **other})
+    assert seen[0] == {**other, "tasks": [{"goal": "implement the retry helper",
+                                           "option": "engineer"}]}
 
 
 def test_pre_tool_call_sees_injected_args(load_host):
