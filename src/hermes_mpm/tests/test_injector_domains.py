@@ -15,7 +15,17 @@ from __future__ import annotations
 import pytest
 
 import hermes_mpm
-from hermes_mpm import _make_delegate_profile_injector
+from hermes_mpm import _make_delegate_profile_injector, profiles, stock
+
+
+@pytest.fixture(autouse=True)
+def every_archetype_configured(monkeypatch):
+    """Stand in for the host: every bundled archetype is a configured option.
+
+    The host-backed behavior is covered by test_contract_stock.py.
+    """
+    monkeypatch.setattr(stock, "configured_options", profiles.list_archetypes)
+    monkeypatch.setattr(stock, "is_valid_task", lambda task: True)
 
 
 @pytest.fixture()
@@ -39,7 +49,7 @@ def test_calendar_event_create_now(injector):
         {"goal": "CREATE these calendar events NOW and RETURN the ids"},
     )
     assert result is not None, "calendar event goal must inject a profile"
-    assert result["args"]["profile"] == "calendar", (
+    assert result["args"]["tasks"][0]["option"] == "calendar", (
         f"expected 'calendar', got {result['args'].get('profile')!r}"
     )
 
@@ -55,7 +65,7 @@ def test_calendar_multi_day_event(injector):
         {"goal": "Create a multi-day calendar event and set four reminders"},
     )
     assert result is not None, "multi-day event goal must inject a profile"
-    assert result["args"]["profile"] == "calendar", (
+    assert result["args"]["tasks"][0]["option"] == "calendar", (
         f"expected 'calendar', got {result['args'].get('profile')!r}"
     )
 
@@ -67,7 +77,7 @@ def test_calendar_schedule_meeting(injector):
         {"goal": "schedule a meeting for tomorrow at 3pm"},
     )
     assert result is not None
-    assert result["args"]["profile"] == "calendar"
+    assert result["args"]["tasks"][0]["option"] == "calendar"
 
 
 def test_calendar_add_to_my_calendar(injector):
@@ -77,7 +87,7 @@ def test_calendar_add_to_my_calendar(injector):
         {"goal": "add the dentist appointment to my calendar"},
     )
     assert result is not None
-    assert result["args"]["profile"] == "calendar"
+    assert result["args"]["tasks"][0]["option"] == "calendar"
 
 
 # ── Search / web-fetch ────────────────────────────────────────────────────────
@@ -95,7 +105,7 @@ def test_search_fetch_and_extract(injector):
         {"goal": "Fetch and extract the full content of this article https://example.com/x"},
     )
     assert result is not None, "web-fetch goal must inject a profile"
-    assert result["args"]["profile"] == "search", (
+    assert result["args"]["tasks"][0]["option"] == "search", (
         f"expected 'search', got {result['args'].get('profile')!r}"
     )
 
@@ -107,7 +117,7 @@ def test_search_content_of_this_article(injector):
         {"goal": "Please summarise the content of this article https://news.example.com/abc"},
     )
     assert result is not None
-    assert result["args"]["profile"] == "search"
+    assert result["args"]["tasks"][0]["option"] == "search"
 
 
 def test_search_extract_the_content_of(injector):
@@ -117,7 +127,7 @@ def test_search_extract_the_content_of(injector):
         {"goal": "extract the content of https://blog.example.com/post"},
     )
     assert result is not None
-    assert result["args"]["profile"] == "search"
+    assert result["args"]["tasks"][0]["option"] == "search"
 
 
 # ── Engineer / audit-codebase ─────────────────────────────────────────────────
@@ -135,7 +145,7 @@ def test_engineer_audit_codebase(injector):
         {"goal": "Audit the fastmail-mcp codebase at /home/david/fastmail-mcp"},
     )
     assert result is not None, "audit codebase goal must inject a profile"
-    assert result["args"]["profile"] == "engineer", (
+    assert result["args"]["tasks"][0]["option"] == "engineer", (
         f"expected 'engineer', got {result['args'].get('profile')!r}"
     )
 
@@ -145,17 +155,17 @@ def test_engineer_audit_no_mail_collision(injector):
 
     Why: 'fastmail' appears in the goal but mail keywords require email ACTION phrases
     ('send an email', 'email to', etc.). A codebase audit must never route to mail.
-    Test: assert result['args']['profile'] != 'mail' (must be 'engineer').
+    Test: assert result['args']['tasks'][0]['option'] != 'mail' (must be 'engineer').
     """
     result = injector(
         "delegate_task",
         {"goal": "audit the fastmail-mcp codebase at /home/david/foo"},
     )
     assert result is not None
-    assert result["args"]["profile"] != "mail", (
+    assert result["args"]["tasks"][0]["option"] != "mail", (
         "audit-codebase goal must not collide with mail profile"
     )
-    assert result["args"]["profile"] == "engineer"
+    assert result["args"]["tasks"][0]["option"] == "engineer"
 
 
 def test_engineer_review_code(injector):
@@ -165,7 +175,7 @@ def test_engineer_review_code(injector):
         {"goal": "review the code in auth.py for security issues"},
     )
     assert result is not None
-    assert result["args"]["profile"] == "engineer"
+    assert result["args"]["tasks"][0]["option"] == "engineer"
 
 
 # ── Mail ─────────────────────────────────────────────────────────────────────
@@ -182,7 +192,7 @@ def test_mail_send_email(injector):
         {"goal": "send an email to bob about the meeting"},
     )
     assert result is not None, "send-email goal must inject a profile"
-    assert result["args"]["profile"] == "mail", (
+    assert result["args"]["tasks"][0]["option"] == "mail", (
         f"expected 'mail', got {result['args'].get('profile')!r}"
     )
 
@@ -195,7 +205,7 @@ def test_mail_email_to(injector):
         {"goal": "email to alice the standup summary from this morning"},
     )
     assert result is not None
-    assert result["args"]["profile"] == "mail"
+    assert result["args"]["tasks"][0]["option"] == "mail"
 
 
 def test_mail_check_inbox(injector):
@@ -205,7 +215,7 @@ def test_mail_check_inbox(injector):
         {"goal": "check my email for messages from the team"},
     )
     assert result is not None
-    assert result["args"]["profile"] == "mail"
+    assert result["args"]["tasks"][0]["option"] == "mail"
 
 
 # ── Ambiguity guards ──────────────────────────────────────────────────────────

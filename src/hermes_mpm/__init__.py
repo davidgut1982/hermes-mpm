@@ -22,7 +22,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import cli, intent, lore_gate, orchestrator, routing, runs_db
+from . import cli, intent, lore_gate, orchestrator, routing, runs_db, stock
 from . import pipeline as mpm_pipeline
 
 logger = logging.getLogger("hermes_mpm")
@@ -736,20 +736,18 @@ def _make_decompose_hint_hook():
 
 
 def _make_delegate_profile_injector():
-    """Return a tool_request middleware callback that injects a `profile` into delegate_task.
+    """Return a tool_request middleware callback that routes delegate_task by goal.
 
-    Why: The LLM rarely includes a profile when calling delegate_task directly, causing
-    children to run under a generic (profileless) context. This middleware conservatively
-    infers the best-matching specialist archetype from the goal text and stamps it on the
-    call -- but ONLY when exactly one profile matches (unambiguous). Zero or multiple
-    matches leave the call untouched so we never misroute.
-    What: Returns cb(tool_name, args, **kwargs) matching the tool_request middleware
-    contract. Returns {"args": mutated_args} when an unambiguous profile is injected,
-    None otherwise. Wraps the entire body in try/except so a middleware error can
-    never break tool execution.
-    Test: cb("delegate_task", {"goal": "please debug this traceback ..."}) ->
-    {"args": {... "profile": "debugger"}}; ambiguous goal -> None; already-set profile
-    -> None; wrong tool_name -> None.
+    Why: The LLM often omits ``option`` on direct delegate_task calls, so children
+    run on the parent's model and tools instead of a specialist's.
+    What: Returns cb(tool_name, args, **kwargs). When exactly one keyword profile
+    matches the goal AND the host has a model_map option of that name, sets
+    ``option`` on the task; a single-``goal`` call is rewritten to a one-entry
+    ``tasks`` list, because stock reads ``option`` only there. Returns
+    {"args": new_args} on a change, else None.
+    Test: with option "engineer" configured, {"goal": "implement x"} ->
+    {"tasks": [{"goal": "implement x", "option": "engineer"}]}; unconfigured,
+    ambiguous, non-model_map and non-delegate_task calls -> None.
     """
     # High-precision keyword->profile map. Only very specific phrases per profile to
     # keep false-positive rate near zero. Conservative by design.
@@ -859,17 +857,7 @@ def _make_delegate_profile_injector():
         ],
     }
 
-    # FIX 4: Cache the known archetype set ONCE at factory-call time (not per
-    # invocation) to avoid a YAML load on every delegate_task. An empty set on
-    # failure makes the injector a safe no-op -- it will never match any profile.
-    try:
-        from . import profiles as _profiles_at_factory  # noqa: PLC0415
-
-        _known_archetypes: set[str] = set(_profiles_at_factory.list_archetypes())
-    except Exception:  # noqa: BLE001 - factory failure must not block plugin load
-        _known_archetypes = set()
-
-    def _infer_profile(text: str, known: set[str]) -> str | None:
+    def _infer_profile(text: str) -> str | None:
         """Return the one unambiguously-matching profile name, or None.
 
         Why: Conservative -- 0 or >1 matches return None so we never guess.
@@ -880,81 +868,74 @@ def _make_delegate_profile_injector():
         lowered = text.lower()
         matched: list[str] = []
         for profile_name, keywords in KEYWORD_PROFILE.items():
-            if profile_name not in known:
-                continue
             if any(kw in lowered for kw in keywords):
                 matched.append(profile_name)
         if len(matched) == 1:
             return matched[0]
         return None
 
-    def cb(tool_name: str, args: dict, **kwargs) -> dict | None:
-        """Middleware callback: inject an inferred profile into delegate_task args.
+    def _route(task: dict, options: list[str]) -> str | None:
+        """Return the configured option inferred from a task's goal and context."""
+        # strip() so a bare goal never gains a trailing space that matches a phrase keyword.
+        text = ((task.get("goal") or "") + " " + (task.get("context") or "")).strip()
+        inferred = _infer_profile(text)
+        logger.info("[MPM-INJECTOR] delegate_task seen: inferred=%r goal=%.80s", inferred, text)
+        return inferred if inferred in options else None
 
-        Why: Keeps children from running profileless when the LLM omits the profile.
-        What: Checks tool_name, examines args for existing profile coverage, infers
-        from goal text, mutates only on an unambiguous single match. Uses the
-        factory-time cached archetype set (Fix 4) so no YAML load on each call.
-        Test: See module-level test_delegate_profile_injector_* tests.
+    def _route_list(args: dict, tasks: list, options: list[str]) -> dict | None:
+        """Set ``option`` on each task that lacks one and has an unambiguous match."""
+        routed = []
+        changed = False
+        for task in tasks:
+            if isinstance(task, dict) and not str(task.get("option") or "").strip():
+                if option := _route(task, options):
+                    task = {**task, "option": option}
+                    changed = True
+            routed.append(task)
+        return {"args": {**args, "tasks": routed}} if changed else None
+
+    def _route_single(args: dict, options: list[str]) -> dict | None:
+        """Rewrite a ``goal`` call to the list form so that ``option`` takes effect."""
+        goal = args.get("goal")
+        if args.get("profile"):  # the caller chose a specialist itself; do not second-guess
+            return None
+        if not isinstance(goal, str) or not goal.strip():
+            return None
+        explicit = str(args.get("option") or "").strip()
+        option = explicit if explicit in options else _route(args, options)
+        if not option:
+            return None
+        task = {k: args[k] for k in ("goal", "context", "role") if args.get(k)}
+        task["option"] = option
+        if not stock.is_valid_task(task):
+            return None
+        rest = {k: v for k, v in args.items() if k not in (*task, "goal", "context", "role")}
+        return {"args": {**rest, "tasks": [task]}}
+
+    def cb(tool_name: str, args: dict, **kwargs) -> dict | None:
+        """Middleware callback: route a delegate_task spawn call.
+
+        Why: Keeps children from running unrouted when the LLM omits ``option``.
+        What: Ignores other tools and control actions (list/steer/stop/continue),
+        then handles the list or single-goal form.
+        Test: {"action": "list", "goal": "implement x"} -> None.
         """
         try:
             if tool_name != "delegate_task":
                 return None
-
-            known = _known_archetypes  # factory-cached set (Fix 4)
-
-            # Handle tasks-list form: {tasks: [{profile, goal, ...}, ...]}
+            if str(args.get("action") or "").strip().lower() not in ("", "spawn"):
+                return None
+            options = stock.configured_options()
+            if not options:
+                return None
             tasks = args.get("tasks")
-            if isinstance(tasks, list):
-                mutated = False
-                for task in tasks:
-                    if not isinstance(task, dict):
-                        continue
-                    existing = (task.get("option") or "").strip()
-                    if existing:
-                        continue  # already set -- respect it
-                    # FIX 1: strip() so a bare single-word goal never introduces
-                    # an artificial trailing space that matches a phrase keyword.
-                    goal_text = (
-                        (task.get("goal") or "") + " " + (task.get("context") or "")
-                    ).strip()
-                    inferred = _infer_profile(goal_text, known)
-                    # [MPM-INJECTOR] diagnostic — logs every delegate_task seen
-                    logger.info(
-                        "[MPM-INJECTOR] delegate_task seen (tasks-list): "
-                        "existing_profile=%r inferred=%r goal=%.80s",
-                        existing or None,
-                        inferred,
-                        goal_text,
-                    )
-                    if inferred:
-                        task["option"] = inferred
-                        mutated = True
-                return {"args": args} if mutated else None
-
-            # Handle single-goal form: {goal: "...", profile?: "..."}
-            existing_top = (args.get("profile") or "").strip()
-            if existing_top:
-                return None  # profile already set -- respect it
-            # FIX 1: strip() so a bare single-word goal (e.g. "deploy") never
-            # gets an artificial trailing space that matches "deploy to"/"deploy the".
-            goal_text = (
-                (args.get("goal") or "") + " " + (args.get("context") or "")
-            ).strip()
-            inferred = _infer_profile(goal_text, known)
-            # [MPM-INJECTOR] diagnostic — logs every delegate_task seen
-            logger.info(
-                "[MPM-INJECTOR] delegate_task seen (single-goal): "
-                "existing_profile=%r inferred=%r goal=%.80s",
-                existing_top or None,
-                inferred,
-                goal_text,
-            )
-            if inferred:
-                args["profile"] = inferred
-                return {"args": args}
-            return None
-        except Exception:  # noqa: BLE001 - middleware error must never break tool execution
+            if isinstance(tasks, list) and tasks:
+                return _route_list(args, tasks, options)
+            if tasks:  # e.g. a JSON string; stock parses it, leave it alone
+                return None
+            return _route_single(args, options)
+        except Exception as exc:  # middleware error must never break tool execution
+            logger.debug("hermes-mpm: delegate_task injector error (ignored): %s", exc)
             return None
 
     return cb

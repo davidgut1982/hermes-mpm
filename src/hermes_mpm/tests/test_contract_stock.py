@@ -1,0 +1,347 @@
+"""Contract tests: the plugin against a real, installed hermes-agent v1.1.x.
+
+Why: The rest of the suite drives the plugin with hand-written fakes, so it stays
+green while the plugin is broken on the host. These tests use the host's own
+plugin loader, delegate_task validation and routing, and hook dispatch.
+What: Only the model HTTP call is faked. Each test gets a throwaway HERMES_HOME
+holding links to this plugin and to the ``advanced-delegation`` plugin, which
+provides ``delegation.backend: model_map``.
+Test: run with hermes-agent importable; point HERMES_ADVANCED_DELEGATION_DIR at
+advanced-delegation if it is not in ``$HERMES_HOME/plugins``. Skipped otherwise.
+"""
+
+from __future__ import annotations
+
+import importlib
+import json
+import os
+import sqlite3
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+try:
+    import run_agent
+    from agent import turn_api_call
+    from agent.delegation_provider import DelegationProvider  # noqa: F401 - v1.1 marker
+    from gateway import session_context
+    from hermes_cli import plugins
+except ImportError as exc:
+    pytest.skip(f"hermes-agent v1.1+ is not importable: {exc}", allow_module_level=True)
+
+_HOST_HOME = Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
+_ADVANCED = Path(
+    os.environ.get("HERMES_ADVANCED_DELEGATION_DIR")
+    or _HOST_HOME / "plugins" / "advanced-delegation"
+)
+if not (_ADVANCED / "model_map.py").is_file():
+    pytest.skip(
+        f"advanced-delegation plugin not found at {_ADVANCED}; "
+        "set HERMES_ADVANCED_DELEGATION_DIR",
+        allow_module_level=True,
+    )
+
+PLUGIN_DIR = Path(__file__).resolve().parents[1]
+PARENT_MODEL = "fake-parent"
+# "debugger" is deliberately not configured, although the plugin ships that archetype.
+OPTIONS = {"engineer": "fake-eng", "ops": "fake-ops", "think": "fake-think"}
+BASE_URL = "http://127.0.0.1:9/v1"
+
+
+def _config(backend: str | None, mpm: dict) -> dict:
+    delegation: dict = {"max_concurrent_children": 2}
+    if backend:
+        delegation["backend"] = backend
+        delegation["backends"] = {
+            "model_map": {
+                "options": [
+                    {"name": n, "description": f"{n} work", "base_url": BASE_URL, "model": m}
+                    for n, m in OPTIONS.items()
+                ]
+            }
+        }
+    return {
+        "plugins": {
+            "enabled": ["advanced-delegation", "hermes_mpm"],
+            "entries": {"hermes_mpm": {"review_gate": {"enabled": False}, **mpm}},
+        },
+        "delegation": delegation,
+    }
+
+
+def _response(content: str | None = None, call: tuple[str, dict] | None = None):
+    calls = None
+    if call:
+        name, args = call
+        fn = SimpleNamespace(name=name, arguments=json.dumps(args))
+        calls = [SimpleNamespace(id="call_1", type="function", function=fn)]
+    message = SimpleNamespace(content=content, tool_calls=calls, reasoning_content=None,
+                              reasoning=None)
+    choice = SimpleNamespace(message=message, finish_reason="tool_calls" if calls else "stop")
+    return SimpleNamespace(choices=[choice], model="fake", usage=None)
+
+
+class Host:
+    """A loaded stock host: run one tool call through a real agent and observe it."""
+
+    def __init__(self, monkeypatch) -> None:
+        self.parent_requests: list[list[dict]] = []
+        self.children: list[SimpleNamespace] = []
+        self._call: tuple[str, dict] | None = None
+        host = self
+
+        def fake_api(agent, api_kwargs):
+            messages = api_kwargs["messages"]
+            if agent.platform == "subagent":
+                host.children.append(SimpleNamespace(model=agent.model, messages=messages))
+                return _response("child done")
+            host.parent_requests.append(messages)
+            if host._call and messages[-1]["role"] != "tool":
+                call, host._call = host._call, None
+                return _response(call=call)
+            return _response("ok")
+
+        monkeypatch.setattr(run_agent.AIAgent, "_interruptible_api_call", fake_api)
+        monkeypatch.setattr(turn_api_call, "_should_stream", lambda agent: False)
+        # Join delegations inside the turn so results are observable when it returns.
+        monkeypatch.setattr(session_context, "async_delivery_supported", lambda: False)
+
+    def turn(self, message: str, call: tuple[str, dict] | None = None) -> dict | None:
+        """Run one user turn; return the parsed result of the tool call, if any."""
+        self._call = call
+        self.parent_requests.clear()
+        agent = run_agent.AIAgent(
+            base_url=BASE_URL, api_key="unused", provider="custom", model=PARENT_MODEL,
+            quiet_mode=True, enabled_toolsets=["delegation", "hermes-mpm"], platform="cli",
+            skip_memory=True, skip_context_files=True,
+        )
+        agent.run_conversation(message)
+        if call is None:
+            return None
+        results = [m for m in self.parent_requests[-1] if m["role"] == "tool"]
+        assert results, "the tool call produced no result"
+        return json.JSONDecoder().raw_decode(results[-1]["content"])[0]
+
+    def delegate(self, args: dict) -> dict:
+        return self.turn("run it", ("delegate_task", args))
+
+    def orchestrate(self, *subtasks: tuple[str, str]) -> dict:
+        args = {"goal": "g", "subtasks": [{"profile": p, "goal": g} for p, g in subtasks]}
+        return self.turn("run it", ("hermes_mpm_orchestrate", args))
+
+
+@pytest.fixture
+def load_host(tmp_path, monkeypatch):
+    """Factory: build a throwaway HERMES_HOME and load both plugins the stock way."""
+
+    def load(backend: str | None = "model_map", mpm: dict | None = None) -> Host:
+        home = tmp_path / "home"
+        (home / "plugins").mkdir(parents=True)
+        (home / "plugins" / "advanced-delegation").symlink_to(_ADVANCED)
+        (home / "plugins" / "hermes_mpm").symlink_to(PLUGIN_DIR)
+        # JSON is valid YAML, so no yaml dependency in the test itself.
+        (home / "config.yaml").write_text(json.dumps(_config(backend, mpm or {})))
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        plugins._reset_plugin_managers_for_tests()
+        plugins.discover_plugins(force=True)
+        return Host(monkeypatch)
+
+    yield load
+    plugins._reset_plugin_managers_for_tests()
+
+
+def _loaded(name: str) -> dict:
+    return next(p for p in plugins.get_plugin_manager().list_plugins() if p["name"] == name)
+
+
+def _text(messages: list[dict]) -> str:
+    return "\n".join(str(m.get("content")) for m in messages)
+
+
+def _clean_run(host: Host, result: dict, models: list[str]) -> None:
+    assert "error" not in result, result
+    assert "_warning" not in result, result["_warning"]
+    assert sorted(c.model for c in host.children) == sorted(models)
+
+
+# ── loading and registration ────────────────────────────────────────────────
+
+
+def test_plugin_loads_without_error(load_host):
+    load_host()
+    entry = _loaded("hermes_mpm")
+    assert entry["enabled"] and not entry["error"], entry
+
+
+@pytest.mark.parametrize("name", ["weather", "time", "diskfree", "svcstatus"])
+def test_slash_command_is_registered(load_host, name):
+    load_host()
+    assert plugins.get_plugin_command_handler(name) is not None
+
+
+def test_time_and_weather_commands_answer(load_host, monkeypatch):
+    load_host()
+    assert ":" in plugins.get_plugin_command_handler("time")("")
+    weather = plugins.get_plugin_command_handler("weather")
+    package = weather.__module__.rsplit(".", 1)[0]
+    core = importlib.import_module(f"{package}.weather_core")
+    monkeypatch.setattr(core, "answer_weather", lambda **kw: "Chicago: clear.")
+    assert weather("Chicago") == "Chicago: clear."
+
+
+# ── pre_llm_call ────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("message", ["what time is it", "please implement the retry helper"])
+def test_pre_llm_call_returns_only_what_stock_honours(load_host, message):
+    load_host(mpm={"follow_default_model": False})
+    results = plugins.invoke_hook(
+        "pre_llm_call", user_message=message, platform="cli", model=PARENT_MODEL,
+        session_id="s", conversation_history=[], is_first_turn=True,
+    )
+    for result in results:
+        assert set(result) <= {"context"}, f"stock ignores {set(result) - {'context'}}"
+
+
+def test_parent_hint_is_true_for_stock_delegate_task(load_host):
+    host = load_host()
+    host.turn("please look into the failing nightly build for me today")
+    sent = _text(host.parent_requests[0])
+    assert "[MPM] You are an orchestrator" in sent
+    assert "`option`" in sent
+    assert "set `profile`" not in sent
+    assert "system_prompt replaces" not in sent
+
+
+def test_child_turn_gets_leaf_hint_only(load_host):
+    host = load_host()
+    host.delegate({"tasks": [{"goal": "report the current state of the build"}]})
+    sent = _text(host.children[0].messages)
+    assert "PARALLEL tool calls" in sent
+    assert "You are an orchestrator" not in sent
+    assert "[AXI TOOLS" not in sent
+
+
+# ── delegate_task injector ──────────────────────────────────────────────────
+
+
+def test_single_goal_call_is_routed_to_inferred_option(load_host):
+    host = load_host()
+    result = host.delegate({"goal": "implement the retry helper", "context": "see utils"})
+    _clean_run(host, result, ["fake-eng"])
+    assert "see utils" in _text(host.children[0].messages)
+
+
+def test_task_list_call_is_routed_to_inferred_option(load_host):
+    host = load_host()
+    result = host.delegate({"tasks": [{"goal": "restart the service on the cluster"}]})
+    _clean_run(host, result, ["fake-ops"])
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"goal": "please debug this traceback for me"},
+        {"tasks": [{"goal": "please debug this traceback for me"}]},
+    ],
+    ids=["single-goal", "task-list"],
+)
+def test_unconfigured_option_is_never_injected(load_host, args):
+    host = load_host()
+    _clean_run(host, host.delegate(args), [PARENT_MODEL])
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"goal": "implement the retry helper"},
+        {"tasks": [{"goal": "implement the retry helper"}]},
+    ],
+    ids=["single-goal", "task-list"],
+)
+def test_nothing_injected_without_model_map(load_host, args):
+    host = load_host(backend=None)
+    _clean_run(host, host.delegate(args), [PARENT_MODEL])
+
+
+def test_explicit_top_level_option_is_honoured(load_host):
+    host = load_host()
+    result = host.delegate({"goal": "implement the retry helper", "option": "think"})
+    _clean_run(host, result, ["fake-think"])
+
+
+def test_goal_the_task_list_form_would_refuse_is_left_alone(load_host):
+    host = load_host()
+    result = host.delegate({"goal": "implement the <feature name> helper"})
+    assert "error" not in result, result
+    assert [c.model for c in host.children] == [PARENT_MODEL]
+
+
+def test_control_action_is_not_rewritten(load_host):
+    host = load_host()
+    result = host.delegate({"action": "list", "goal": "implement the retry helper"})
+    assert "error" not in result, result
+    assert not host.children
+
+
+def test_pre_tool_call_sees_injected_args(load_host):
+    host = load_host()
+    seen: list[dict] = []
+    plugins.get_plugin_manager()._hooks.setdefault("pre_tool_call", []).append(
+        lambda **kw: seen.append(kw["args"])
+    )
+    host.delegate({"goal": "implement the retry helper"})
+    assert seen[0]["tasks"][0]["option"] == "engineer"
+
+
+# ── hermes_mpm_orchestrate ──────────────────────────────────────────────────
+
+
+def test_orchestrate_fans_out_on_configured_options(load_host):
+    host = load_host()
+    result = host.orchestrate(("engineer", "write the retry helper"),
+                              ("think", "weigh the two retry designs"))
+    _clean_run(host, result, ["fake-eng", "fake-think"])
+
+
+def test_orchestrate_names_the_missing_option(load_host):
+    host = load_host()
+    result = host.orchestrate(("debugger", "find why the build fails"))
+    assert result["error"].startswith("subtasks[0]"), result["error"]
+    assert "debugger" in result["error"]
+    assert all(name in result["error"] for name in OPTIONS)
+    assert not host.children
+
+
+def test_orchestrate_explains_missing_model_map(load_host):
+    host = load_host(backend=None)
+    result = host.orchestrate(("engineer", "write the retry helper"))
+    assert "model_map" in result["error"]
+    assert not host.children
+
+
+def test_orchestrate_schema_offers_the_configured_options(load_host):
+    host = load_host()
+    host.turn("hi")
+    from tools.registry import registry
+
+    schema = registry.get_entry("hermes_mpm_orchestrate").schema
+    items = schema["parameters"]["properties"]["subtasks"]["items"]
+    assert items["properties"]["profile"]["enum"] == list(OPTIONS)
+
+
+# ── observers and config ────────────────────────────────────────────────────
+
+
+def test_child_run_is_recorded_start_to_stop(load_host):
+    host = load_host()
+    host.delegate({"tasks": [{"goal": "report the current state of the build"}]})
+    with sqlite3.connect(Path(os.environ["HERMES_HOME"]) / "mpm_runs.db") as db:
+        rows = db.execute("SELECT status, ended_at FROM runs").fetchall()
+    assert rows and rows[0][1], rows
+
+
+def test_model_swap_config_is_reported_as_unsupported(load_host, caplog):
+    load_host(mpm={"follow_default_model": False})
+    assert "follow_default_model" in caplog.text
