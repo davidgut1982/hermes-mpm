@@ -332,6 +332,22 @@ def _gate_tasks(
     return allowed, blocked
 
 
+def _refused(result: Any) -> bool:
+    """Return whether delegate_task turned the whole call away.
+
+    Why: a refused call started nothing, so it must not count as a duplicate.
+    What: True for an ``error`` reply with no results and no delegation handle.
+    Test: '{"error": "x"}' -> True; a dispatched or results reply -> False.
+    """
+    try:
+        reply = json.loads(result) if isinstance(result, str) else result
+    except ValueError:
+        return False
+    if not isinstance(reply, dict) or "error" not in reply:
+        return False
+    return not (reply.get("results") or reply.get("delegation_id"))
+
+
 def handle(args: Dict[str, Any], **_kwargs) -> str:
     """Validate subtasks, gate each, then fan the survivors out via one delegate_task.
 
@@ -373,6 +389,9 @@ def handle(args: Dict[str, Any], **_kwargs) -> str:
     # Dedup guard: suppress identical fan-outs triggered by async-completion
     # re-entry (the root cause of duplicate calendar events). Wrap the entire
     # check so any failure in the dedup logic falls through to normal dispatch.
+    # The call is recorded before dispatch (to catch a concurrent twin) and
+    # forgotten again if it is refused.
+    _key = None
     try:
         _now = time.monotonic()
         # Prune expired entries first to keep the dict from growing unbounded.
@@ -437,7 +456,11 @@ def handle(args: Dict[str, Any], **_kwargs) -> str:
             result = _CTX.dispatch_tool(DELEGATE_TOOL, payload)
     except Exception as exc:
         logger.warning("hermes-mpm orchestrate: delegate_task dispatch failed: %s", exc)
+        _RECENT_DISPATCHES.pop(_key, None)
         return json.dumps({"error": f"delegate_task dispatch failed: {exc}", "blocked": blocked})
+
+    if _refused(result):
+        _RECENT_DISPATCHES.pop(_key, None)
 
     # No blocked subtasks: return the delegate result verbatim (back-compat).
     if not blocked:

@@ -553,3 +553,22 @@ def _args_seen_by_hooks() -> list[dict]:
         lambda **kw: seen.append(kw["args"])
     )
     return seen
+
+
+# ── orchestrate duplicate suppression ───────────────────────────────────────
+
+
+def test_refused_orchestrate_call_can_be_retried_at_once(load_host):
+    host = load_host(engineer=UNRUNNABLE["toolsets-the-parent-lacks"])
+    first = host.orchestrate(("engineer", "write the retry helper"))
+    second = host.orchestrate(("engineer", "write the retry helper"))
+    assert "none of this route's toolsets" in first["error"], first
+    assert second == first
+
+
+def test_repeated_orchestrate_call_is_still_suppressed(load_host):
+    host = load_host()
+    host.orchestrate(("engineer", "write the retry helper"))
+    second = host.orchestrate(("engineer", "write the retry helper"))
+    assert second["status"] == "duplicate_suppressed", second
+    assert len(host.children) == 1
