@@ -25,6 +25,7 @@ def every_archetype_configured(monkeypatch):
     """
     monkeypatch.setattr(stock, "configured_options", profiles.list_archetypes)
     monkeypatch.setattr(stock, "is_valid_task", lambda task: True)
+    monkeypatch.setattr(stock, "route_error", lambda task: None)
 
 
 # ── EDIT 1: ORCHESTRATE_SCHEMA steering ─────────────────────────────────────

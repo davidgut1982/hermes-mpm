@@ -59,6 +59,28 @@ def settings_option_names() -> list[str]:
         return []
 
 
+def route_error(task: dict) -> str | None:
+    """Return why stock could not start this task on its ``option``, or None.
+
+    Why: a configured option can still be unrunnable (a toolset cap the parent
+    cannot meet, a provider without a key), and adding it would turn a working
+    call into a refusal.
+    What: asks stock's ``resolve_task_routes``, the call a spawn makes before it
+    builds a child. It starts no child; resolving credentials may refresh a
+    provider token, exactly as the spawn itself would.
+    Test: cap an option to a toolset the parent lacks; assert a reason.
+    """
+    try:
+        from agent.subagent_lifecycle import get_active_subagent_parent
+        from agent.subagents.config import _load_config
+        from agent.subagents.routes import resolve_task_routes
+
+        routes, error = resolve_task_routes([task], _load_config(), get_active_subagent_parent())
+        return error or routes[0].error
+    except Exception as exc:  # cannot tell: treat as unrunnable and leave the call alone
+        return f"could not check the route: {exc}"
+
+
 def is_valid_task(task: dict) -> bool:
     """Return whether stock's ``tasks=[...]`` form accepts this single task.
 

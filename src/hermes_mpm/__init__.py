@@ -696,8 +696,8 @@ def _make_delegate_profile_injector():
     Why: The LLM often omits ``option`` on direct delegate_task calls, so children
     run on the parent's model and tools instead of a specialist's.
     What: Returns cb(tool_name, args, **kwargs). When exactly one keyword profile
-    matches the goal AND the host has a model_map option of that name, sets
-    ``option`` on the task; a single-``goal`` call is rewritten to a one-entry
+    matches the goal AND the host has a model_map option of that name that it
+    can actually start, sets ``option`` on the task; a single-``goal`` call is rewritten to a one-entry
     ``tasks`` list, because stock reads ``option`` only there. Returns
     {"args": new_args} on a change, else None.
     Test: with option "engineer" configured, {"goal": "implement x"} ->
@@ -837,6 +837,16 @@ def _make_delegate_profile_injector():
         logger.info("[MPM-INJECTOR] delegate_task seen: inferred=%r goal=%.80s", inferred, text)
         return inferred if inferred in options else None
 
+    def _can_run(task: dict) -> bool:
+        """Return whether stock can start ``task``; warn with the reason if not."""
+        if reason := stock.route_error(task):
+            logger.warning(
+                "hermes-mpm: left delegate_task unrouted, option %r cannot run: %s",
+                task["option"], reason,
+            )
+            return False
+        return True
+
     def _route_list(args: dict, tasks: list, options: list[str]) -> dict | None:
         """Set ``option`` on each task that lacks one and has an unambiguous match."""
         routed = []
@@ -844,8 +854,10 @@ def _make_delegate_profile_injector():
         for task in tasks:
             if isinstance(task, dict) and not str(task.get("option") or "").strip():
                 if option := _route(task, options):
-                    task = {**task, "option": option}
-                    changed = True
+                    candidate = {**task, "option": option}
+                    if _can_run(candidate):
+                        task = candidate
+                        changed = True
             routed.append(task)
         return {"args": {**args, "tasks": routed}} if changed else None
 
@@ -862,7 +874,7 @@ def _make_delegate_profile_injector():
             return None
         task = {k: args[k] for k in ("goal", "context", "role") if args.get(k)}
         task["option"] = option
-        if not stock.is_valid_task(task):
+        if not stock.is_valid_task(task) or not _can_run(task):
             return None
         rest = {k: v for k, v in args.items() if k not in (*task, "goal", "context", "role")}
         return {"args": {**rest, "tasks": [task]}}

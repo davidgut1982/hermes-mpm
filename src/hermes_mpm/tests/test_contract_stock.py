@@ -51,7 +51,7 @@ OPTIONS = {"engineer": "fake-eng", "ops": "fake-ops", "think": "fake-think"}
 BASE_URL = "http://127.0.0.1:9/v1"
 
 
-def _config(backend: str | None, mpm: dict) -> dict:
+def _config(backend: str | None, mpm: dict, engineer: dict | None = None) -> dict:
     delegation: dict = {"max_concurrent_children": 2}
     if backend:
         delegation["backend"] = backend
@@ -63,6 +63,9 @@ def _config(backend: str | None, mpm: dict) -> dict:
                 ]
             }
         }
+    if backend and engineer is not None:
+        options = delegation["backends"]["model_map"]["options"]
+        options[0] = {"name": "engineer", "description": "code", **engineer}
     return {
         "plugins": {
             "enabled": ["advanced-delegation", "hermes_mpm"],
@@ -137,13 +140,14 @@ class Host:
 def load_host(tmp_path, monkeypatch):
     """Factory: build a throwaway HERMES_HOME and load both plugins the stock way."""
 
-    def load(backend: str | None = "model_map", mpm: dict | None = None) -> Host:
+    def load(backend: str | None = "model_map", mpm: dict | None = None,
+             engineer: dict | None = None) -> Host:
         home = tmp_path / "home"
         (home / "plugins").mkdir(parents=True)
         (home / "plugins" / "advanced-delegation").symlink_to(_ADVANCED)
         (home / "plugins" / "hermes_mpm").symlink_to(PLUGIN_DIR)
         # JSON is valid YAML, so no yaml dependency in the test itself.
-        (home / "config.yaml").write_text(json.dumps(_config(backend, mpm or {})))
+        (home / "config.yaml").write_text(json.dumps(_config(backend, mpm or {}, engineer)))
         monkeypatch.setenv("HERMES_HOME", str(home))
         plugins._reset_plugin_managers_for_tests()
         plugins.discover_plugins(force=True)
@@ -463,3 +467,33 @@ def test_cluster_commands_render_the_reply(load_host, monkeypatch, name, args, p
     client = importlib.import_module(f"{package}.cluster_ops_client")
     monkeypatch.setattr(client, "call_tool", lambda tool, arguments: payload)
     assert expected in handler(args)
+
+
+# ── options stock cannot run ────────────────────────────────────────────────
+
+# The parent session has no "web" toolset, and no OpenRouter key is set.
+UNRUNNABLE = {
+    "toolsets-the-parent-lacks": {"base_url": BASE_URL, "model": "fake-eng", "toolsets": ["web"]},
+    "provider-without-a-key": {"provider": "openrouter", "model": "some/model"},
+}
+
+
+@pytest.mark.parametrize("engineer", UNRUNNABLE.values(), ids=UNRUNNABLE)
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"goal": "implement the retry helper"},
+        {"tasks": [{"goal": "implement the retry helper"}]},
+        {"goal": "implement the retry helper", "option": "engineer"},
+    ],
+    ids=["single-goal", "task-list", "explicit-top-level"],
+)
+def test_option_stock_cannot_run_is_not_injected(load_host, monkeypatch, caplog, engineer, args):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    host = load_host(engineer=engineer)
+    result = host.delegate(args)
+    assert "error" not in result, result
+    assert [c.model for c in host.children] == [PARENT_MODEL]
+    warnings = [r.getMessage() for r in caplog.records
+                if r.levelname == "WARNING" and r.name == "hermes_mpm"]
+    assert len(warnings) == 1 and "'engineer'" in warnings[0], warnings
