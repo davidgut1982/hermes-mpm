@@ -61,19 +61,6 @@ def test_answer_weather_explicit_home_never_geocoded(monkeypatch=None):
     assert out_city == "LABEL=STUB Chicago"
 
 
-def test_intent_rewrite_drops_home():
-    from hermes_mpm import intent
-    assert intent.match_intent("what's the weather at home") == {
-        "action": "rewrite",
-        "text": "/weather",
-    }
-    assert intent.match_intent("weather in Chicago") == {
-        "action": "rewrite",
-        "text": "/weather Chicago",
-    }
-    assert intent.extract_location("weather at home") is None
-
-
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

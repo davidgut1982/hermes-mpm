@@ -22,7 +22,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import cli, intent, lore_gate, orchestrator, routing, runs_db, stock
+from . import cli, intent, lore_gate, orchestrator, runs_db, stock
 from . import pipeline as mpm_pipeline
 
 logger = logging.getLogger("hermes_mpm")
@@ -527,46 +527,6 @@ def _maybe_run_startup_maintenance() -> None:
             _startup_maintenance_done = True
 
 
-def _make_pre_llm_call(cfg: dict):
-    """Compose intent (short-circuit) then routing (model swap) into one handler.
-
-    Why: The engine traverses ALL ``pre_llm_call`` results, but the two
-    capabilities have a strict precedence: a deterministic intent answer
-    (``{"final_response"}``) makes any model swap moot, so intent must win when it
-    matches. Composing them into one registered callback keeps that precedence
-    explicit and avoids relying on hook-ordering. Both surfaces (gateway/TUI/
-    dashboard) traverse pre_llm_call now, so this single handler unifies routing
-    across every surface — no separate pre_gateway_dispatch path, no
-    double-routing.
-    What: Returns ``handler(**kw)`` that first runs intent; if intent returns a
-    ``{"final_response"}`` it is returned immediately (turn short-circuits, no
-    LLM). Otherwise it returns routing's model bundle (or None to defer). Each
-    sub-handler swallows its own errors.
-    Test: weather text -> intent's {"final_response"}; "implement …" -> routing's
-    model bundle; unrelated short prose -> None or the default-tier bundle.
-    """
-    routing_handler = routing.make_pre_llm_call_handler(cfg)
-
-    def composed(**kw):
-        # Intent first: a deterministic answer short-circuits the turn, which
-        # makes any model swap irrelevant — so return it immediately.
-        try:
-            answer = intent.pre_llm_call(**kw)
-            if answer is not None:
-                return answer
-        except Exception as exc:  # never break the turn
-            logger.debug("hermes-mpm: intent pre_llm_call error (ignored): %s", exc)
-        # No intent match → let routing pick the tier's model bundle (or None).
-        try:
-            return routing_handler(**kw)
-        except Exception as exc:  # never break the turn
-            logger.debug("hermes-mpm: routing pre_llm_call error (ignored): %s", exc)
-            return None
-
-    composed.__name__ = "hermes_mpm_pre_llm_call"
-    return composed
-
-
 # Concise decomposition instruction injected as user-message context every turn.
 # Kept as a module constant so tests can read it without instantiating the hook.
 # Length target: <200 tokens. Do NOT add examples here — the SKILL.md has them.
@@ -976,9 +936,9 @@ def register(ctx) -> None:
     Why: One hub so the host's PluginManager has a single register() to call;
     per-capability try/except keeps a single bad hook from failing the whole
     plugin on older cores.
-    What: Registers the ``mpm`` CLI command, the composed pre_llm_call
-    (intent short-circuit + cross-surface tier routing), the four intent slash
-    commands, the orchestrate tool (real parallel fan-out), and the PM skill.
+    What: Registers the ``mpm`` CLI command, the context-injecting pre_llm_call
+    hooks, the four slash commands, the delegate_task injector, the orchestrate
+    and pipeline tools, the review gate and the PM skill.
     Test: Run against a fake ctx and assert the CLI command, the
     pre_llm_call hook, the orchestrate tool, the skill, and the four
     intent commands were all registered.
@@ -1049,14 +1009,13 @@ def register(ctx) -> None:
     except Exception as exc:
         logger.warning("hermes-mpm: CLI command registration failed: %s", exc)
 
-    # 2) pre_llm_call — composed intent short-circuit + cross-surface tier routing.
-    #    Runs on every surface (gateway/TUI/dashboard); no pre_gateway_dispatch
-    #    handler is registered (the gateway also traverses pre_llm_call now, so a
-    #    second seam would double-route).
-    try:
-        ctx.register_hook("pre_llm_call", _make_pre_llm_call(cfg))
-    except Exception as exc:
-        logger.debug("hermes-mpm: pre_llm_call hook skipped: %s", exc)
+    # 2) Model routing. hermes v1.1 ignores a model bundle returned by
+    #    pre_llm_call, so no routing hook is registered; say so if it was asked for.
+    if not cfg.get("follow_default_model", True):
+        logger.warning(
+            "hermes-mpm: follow_default_model: false has no effect on hermes v1.1; the "
+            "session keeps its own model. Route subagents with delegation.backend: model_map."
+        )
 
     # 2c) Decomposition hint — inject parallel fan-out guidance as user-message
     #     context on every turn. Registered as a SEPARATE hook (not merged into
@@ -1238,6 +1197,6 @@ def register(ctx) -> None:
         logger.error("hermes-mpm: review gate registration failed: %s", exc)
 
     logger.info(
-        "hermes-mpm registered: mpm CLI + pre_llm_call (routing+intent+lore_gate) "
+        "hermes-mpm registered: mpm CLI + pre_llm_call (lore_gate) "
         "+ decompose_hint + axi_cheatsheet + orchestrate tool + skill"
     )
