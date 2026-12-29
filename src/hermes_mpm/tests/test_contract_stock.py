@@ -429,3 +429,20 @@ def test_background_child_run_is_also_closed(load_host, monkeypatch):
         with sqlite3.connect(Path(os.environ["HERMES_HOME"]) / "mpm_runs.db") as db:
             rows = db.execute("SELECT ended_at FROM runs").fetchall()
     assert rows and rows[0][0], rows
+
+
+def test_example_config_arms_the_gate_and_offers_its_options(load_host, monkeypatch, caplog):
+    yaml = pytest.importorskip("yaml")
+    example = PLUGIN_DIR.parents[1] / "config.example.yaml"
+    config = yaml.safe_load(example.read_text())
+    host = load_host()
+    home = Path(os.environ["HERMES_HOME"])
+    (home / "config.yaml").write_text(json.dumps(config))
+    plugins._reset_plugin_managers_for_tests()
+    with caplog.at_level("INFO"):
+        plugins.discover_plugins(force=True)
+    assert "review gate: ACTIVE" in caplog.text
+    stock = importlib.import_module("hermes_plugins.hermes_mpm.stock")
+    expected = [o["name"] for o in config["delegation"]["backends"]["model_map"]["options"]]
+    assert stock.configured_options() == expected
+    assert not host.children

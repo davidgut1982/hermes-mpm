@@ -1,109 +1,67 @@
-# hermes-mpm example configuration.
+# hermes-mpm example configuration for hermes-agent v1.1.
 #
-# Drop the `hermes_mpm` block (and the smart_model_routing toggle) into your
-# Hermes config.yaml. The api_key for the openrouter provider is read from the
-# OPENROUTER_API_KEY environment variable — never hardcode the secret here.
+# Merge these blocks into your Hermes config.yaml. API keys are read from the
+# environment (or <hermes_home>/.env); never put them in this file.
 
 plugins:
   enabled:
+    # Provides `delegation.backend: model_map`. It is a separate plugin, not
+    # part of this one, and must be installed.
+    - advanced-delegation
     - hermes_mpm
 
-# Disable the core's built-in router so hermes-mpm's tiered routing is the
-# single authority over per-session model selection.
-smart_model_routing:
-  enabled: false
+# How subagents get their model, instructions and toolsets. Each option name is
+# what a task's `option` (delegate_task) or `profile` (hermes_mpm_orchestrate)
+# may say. The plugin only ever uses names listed here.
+delegation:
+  backend: model_map
+  max_concurrent_children: 2
+  backends:
+    model_map:
+      # default: engineer   # option for tasks that name none. Without it they
+      #                     # run on the parent's model and tools.
+      options:
+        - name: engineer
+          description: Write, refactor and review code.
+          provider: openrouter
+          model: deepseek/deepseek-v4-pro
+          instructions: You are a software engineer. Verify before reporting.
+          toolsets: [file, terminal]
+        - name: ops
+          description: Services, deployment and host checks.
+          provider: openrouter
+          model: qwen/qwen3-235b-a22b-2507
+          instructions: You are an operations engineer. Observe, then report.
+          toolsets: [terminal]
+        - name: search
+          description: Current information from the web.
+          provider: openrouter
+          model: qwen/qwen3-235b-a22b-2507
+          toolsets: [web]
+        # The keyword router also knows: debugger, kb, homelab, version-control,
+        # calendar, files, mail. It skips any you do not configure.
+        # A toolset name the host does not know is dropped without a warning.
 
 hermes_mpm:
-  # Routing writes a COMPLETE session override (incl. api_key) for profiles in
-  # profile_tier_map, so it supersedes the profile's pinned model.
-  profile_precedence: routing_wins
-
-  # Tier -> model. Provider creds come from the `openrouter` block below.
+  # Model tiers. `tiers.main.model` must name the model your session actually
+  # runs on: the review gate uses it to prove the reviewer comes from another
+  # lab, and blocks every delegate_task when it is missing or the lab matches.
+  # The other tiers are used only by the `hermes mpm routing` dry run.
   tiers:
-    free_background:
-      model: "meta-llama/llama-3.3-70b-instruct:free"
-      fallbacks:
-        - "openai/gpt-oss-120b:free"
-        - "qwen/qwen3-235b-a22b-2507"
-    cheap_workhorse:
-      model: "qwen/qwen3-235b-a22b-2507"
     main:
-      model: "deepseek/deepseek-v4-flash"
+      model: "z-ai/glm-5"
     strong:
       model: "deepseek/deepseek-v4-pro"
-    max:
-      model: "anthropic/claude-sonnet-4.6"
-
-  # Profile -> tier. Listed profiles are RE-ROUTED (routing wins). Profiles NOT
-  # listed keep their own model.
-  profile_tier_map:
-    describer: free_background
-    kb: free_background
-    memory: free_background
-    receipts: free_background
-    ocr: free_background
-    engineer: strong
-    debugger: strong
-    homelab: strong
-    mcp-builder: strong
-
-  bulk_profiles:
-    - describer
-    - kb
-    - memory
-    - receipts
-    - ocr
-
-  complexity_keywords:
-    - implement
-    - debug
-    - refactor
-    - diagnose
-    - migrate
-    - architect
-    - broken
-    - failing
-    - design
-    - optimize
-
-  simple_keywords:
-    - status
-    - show
-    - check
-    - list
-
-  thresholds:
-    max_chars: 600
-    max_words: 120
-
-  platforms:
-    cli:
-      enabled: false        # CLI opt-out: keep the operator's pinned local model
-    telegram:
-      enabled: true
-    api_server:
-      enabled: true
-    cron:
-      enabled: true
-
-  openrouter:
-    provider: openrouter
-    base_url: "https://openrouter.ai/api/v1"
-    api_key_env: OPENROUTER_API_KEY
 
   # Durable subagent run tracking (the `hermes mpm runs` read surface). Runs land
   # in <hermes_home>/mpm_runs.db; ended rows older than retention_days are purged
-  # once on the gateway's first hook. A non-positive value disables purging (keep
-  # all history).
+  # once on the gateway's first hook. A non-positive value disables purging.
   runs:
     retention_days: 30
 
-  # Fail-closed, independent code-review GATE for delegate_task. The reviewer is
-  # an INDEPENDENT model (different lab from the orchestrator); a same-lab pairing
-  # trips the cross-lab guard and blocks all delegate_task. Only the gated tiers
-  # (blast-radius) are reviewed; trivial/standard work passes without a reviewer
-  # call. The reviewer is TIGHTEN-ONLY: it may add constraints or BLOCK, never
-  # grant tools or rewrite the base request.
+  # Fail-closed, independent review GATE for delegate_task. Only the gated tiers
+  # (blast radius) are reviewed. The reviewer may BLOCK or add constraints.
+  # Note: on v1.1 added constraints are recorded but do not reach the child.
   review_gate:
     enabled: true
     fail_closed: true
