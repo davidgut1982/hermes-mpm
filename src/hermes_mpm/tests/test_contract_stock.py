@@ -353,7 +353,9 @@ def test_child_run_is_recorded_start_to_stop(load_host):
     host.delegate({"tasks": [{"goal": "report the current state of the build"}]})
     with sqlite3.connect(Path(os.environ["HERMES_HOME"]) / "mpm_runs.db") as db:
         rows = db.execute("SELECT status, ended_at FROM runs").fetchall()
+        batches = db.execute("SELECT tool_call_count FROM turn_batches").fetchall()
     assert rows and rows[0][1], rows
+    assert batches and batches[0][0] == 1, batches
 
 
 def test_model_swap_config_is_reported_as_unsupported(load_host, caplog):
