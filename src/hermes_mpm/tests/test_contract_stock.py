@@ -12,10 +12,12 @@ advanced-delegation if it is not in ``$HERMES_HOME/plugins``. Skipped otherwise.
 
 from __future__ import annotations
 
+import argparse
 import importlib
 import json
 import os
 import sqlite3
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -357,3 +359,71 @@ def test_child_run_is_recorded_start_to_stop(load_host):
 def test_model_swap_config_is_reported_as_unsupported(load_host, caplog):
     load_host(mpm={"follow_default_model": False})
     assert "follow_default_model" in caplog.text
+
+
+# ── remaining registrations ─────────────────────────────────────────────────
+
+
+def _gated(monkeypatch, host_factory, reply: str):
+    """Load with the review gate armed and its reviewer HTTP call faked."""
+    host = host_factory(
+        mpm={"review_gate": {"enabled": True}, "tiers": {"main": {"model": "z-ai/glm"}}}
+    )
+    prompts: list = []
+    adapter = importlib.import_module("hermes_plugins.hermes_mpm.gate.adapter")
+
+    def fake_reviewer(prompt, config):
+        prompts.append(prompt)
+        return reply
+
+    monkeypatch.setattr(adapter, "call_reviewer", fake_reviewer)
+    return host, prompts
+
+
+def test_review_gate_blocks_delegate_task_and_reviews_once(load_host, monkeypatch):
+    host, prompts = _gated(monkeypatch, load_host, "BLOCK not today")
+    result = host.delegate({"goal": "delete the production database"})
+    assert "review-gate" in result["error"] and "not today" in result["error"]
+    assert len(prompts) == 1
+    assert not host.children
+
+
+def test_cli_command_and_skill_are_registered(load_host, capsys):
+    load_host()
+    manager = plugins.get_plugin_manager()
+    command = manager._cli_commands["mpm"]
+    parser = argparse.ArgumentParser()
+    command["setup_fn"](parser)
+    command["handler_fn"](parser.parse_args(["list-profiles"]))
+    assert "engineer" in capsys.readouterr().out
+    assert manager.find_plugin_skill("hermes_mpm:pm_orchestrator").is_file()
+
+
+def test_pipeline_tools_answer_through_the_registry(load_host):
+    load_host()
+    from tools.registry import registry
+
+    started = registry.dispatch("pipeline_init", {"task_id": "t1", "description": "d"}, task_id="x")
+    status = registry.dispatch("pipeline_status", {"task_id": "t1"}, task_id="x")
+    assert "error" not in json.loads(started), started
+    assert "t1" in status
+
+
+def test_dashboard_api_imports(load_host):
+    load_host()
+    api = importlib.import_module("hermes_plugins.hermes_mpm.dashboard.plugin_api")
+    assert api.router.routes
+
+
+def test_background_child_run_is_also_closed(load_host, monkeypatch):
+    host = load_host()
+    monkeypatch.setattr(session_context, "async_delivery_supported", lambda: True)
+    result = host.delegate({"tasks": [{"goal": "report the current state of the build"}]})
+    assert result["status"] == "dispatched", result
+    deadline = time.monotonic() + 30
+    rows: list = []
+    while time.monotonic() < deadline and not (rows and rows[0][0]):
+        time.sleep(0.2)
+        with sqlite3.connect(Path(os.environ["HERMES_HOME"]) / "mpm_runs.db") as db:
+            rows = db.execute("SELECT ended_at FROM runs").fetchall()
+    assert rows and rows[0][0], rows
