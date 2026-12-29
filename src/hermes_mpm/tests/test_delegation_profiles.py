@@ -16,6 +16,7 @@ import pytest
 import hermes_mpm
 from hermes_mpm import orchestrator, profiles, stock
 
+
 @pytest.fixture(autouse=True)
 def every_archetype_configured(monkeypatch):
     """Stand in for the host: every bundled archetype is a configured option.
