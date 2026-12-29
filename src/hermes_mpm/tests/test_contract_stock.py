@@ -527,3 +527,29 @@ def test_reviewer_blocks_a_list_form_call(load_host, monkeypatch):
     assert "not today" in result["error"], result
     assert "delete the production database" in prompts[0]
     assert not host.children
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"goal": "implement the retry helper", "option": "bogus"},
+        {"tasks": [{"goal": "implement the retry helper"}], "option": "bogus"},
+        {"goal": "implement the retry helper", "profile": "engineer"},
+    ],
+    ids=["single-goal", "task-list", "profile"],
+)
+def test_caller_choice_is_never_replaced_by_a_guess(load_host, args):
+    host = load_host()
+    seen = _args_seen_by_hooks()
+    host.delegate(args)
+    assert seen == [args]
+    assert [c.model for c in host.children] == [PARENT_MODEL]
+
+
+def _args_seen_by_hooks() -> list[dict]:
+    """Collect the delegate_task args as they are after the middleware ran."""
+    seen: list[dict] = []
+    plugins.get_plugin_manager()._hooks.setdefault("pre_tool_call", []).append(
+        lambda **kw: seen.append(kw["args"])
+    )
+    return seen

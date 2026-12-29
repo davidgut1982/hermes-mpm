@@ -864,12 +864,12 @@ def _make_delegate_profile_injector():
     def _route_single(args: dict, options: list[str]) -> dict | None:
         """Rewrite a ``goal`` call to the list form so that ``option`` takes effect."""
         goal = args.get("goal")
-        if args.get("profile"):  # the caller chose a specialist itself; do not second-guess
-            return None
         if not isinstance(goal, str) or not goal.strip():
             return None
         explicit = str(args.get("option") or "").strip()
-        option = explicit if explicit in options else _route(args, options)
+        if explicit and explicit not in options:
+            return None
+        option = explicit or _route(args, options)
         if not option:
             return None
         task = {k: args[k] for k in ("goal", "context", "role") if args.get(k)}
@@ -895,8 +895,12 @@ def _make_delegate_profile_injector():
             options = stock.configured_options()
             if not options:
                 return None
+            if args.get("profile"):  # the caller chose a specialist; do not second-guess
+                return None
             tasks = args.get("tasks")
             if isinstance(tasks, list) and tasks:
+                if args.get("option"):  # likewise, though stock ignores it here
+                    return None
                 return _route_list(args, tasks, options)
             if tasks:  # e.g. a JSON string; stock parses it, leave it alone
                 return None
