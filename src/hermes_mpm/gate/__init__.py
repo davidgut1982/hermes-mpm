@@ -11,7 +11,8 @@ to register), and registers the seams. ``derive_lab`` maps a model id to a
 vendor lab.
 Test: same lab -> block-all override; different lab -> normal; disabled -> no-op;
 seam registration failure -> fail-closed override; unknown orchestrator lab ->
-fail-closed + warning. State line emitted for every path (ACTIVE/DISABLED/FAILED).
+fail-closed + warning (both waived by ``cross_lab_guard: false``). State line
+emitted for every path (ACTIVE/DISABLED/FAILED).
 """
 
 from __future__ import annotations
@@ -103,8 +104,9 @@ def register_gate(ctx, *, raw_config: dict | None = None) -> None:
 
     Why: Wires the gate into the plugin seams with a cross-lab startup guard.
     What: Loads config; if disabled -> DISABLED (no-op, delegation flows); derives
-    labs; same lab OR unknown orchestrator lab OR any seam registration failure ->
-    fail-closed; always emits an explicit gate state line.
+    labs; same lab OR unknown orchestrator lab (each only while cross_lab_guard is
+    on) OR any seam registration failure -> fail-closed; always emits an explicit
+    gate state line.
     Test: see test_gate.py cross-lab cases and security findings tests.
 
     Seam registration contract (Finding 1):
@@ -168,14 +170,21 @@ def register_gate(ctx, *, raw_config: dict | None = None) -> None:
         )
 
     # LOW-1: if orchestrator lab cannot be determined, lab independence is
-    # unverifiable. Fail closed rather than run open without the guard.
+    # unverifiable. Fail closed rather than run open without the guard — unless
+    # the operator has waived the independence rule via cross_lab_guard=false.
     if not orchestrator_lab:
-        fail_closed_override = True
-        fail_closed_reason = (
-            "orchestrator lab unknown (tiers.main.model absent or unrecognised) "
-            "— cannot verify lab independence, blocking all delegate_task"
-        )
-        logger.warning("hermes-mpm gate: %s", fail_closed_reason)
+        if cfg.cross_lab_guard:
+            fail_closed_override = True
+            fail_closed_reason = (
+                "orchestrator lab unknown (tiers.main.model absent or unrecognised) "
+                "— cannot verify lab independence, blocking all delegate_task"
+            )
+            logger.warning("hermes-mpm gate: %s", fail_closed_reason)
+        else:
+            logger.warning(
+                "hermes-mpm gate: cross-lab guard disabled by config; "
+                "orchestrator lab unknown is tolerated"
+            )
 
     audit = AuditStore(cfg.audit_path)
     adapter = ReviewGateAdapter(

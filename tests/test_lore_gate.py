@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
-import os
+import subprocess
 from unittest.mock import MagicMock, call, patch
 
 import pytest
 
 from hermes_mpm import lore_gate
+
+
+class _Clock:
+    """Stateful stand-in for time.monotonic() — advance ``now`` between calls."""
+
+    def __init__(self, now: float = 1000.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
 
 
 # ── _should_search tests ────────────────────────────────────────────────────
@@ -127,9 +137,67 @@ data:
         assert results[0]["title"] == "Lore Gate Design"
         assert results[1]["kb_id"] == "kb_def456"
 
-    def test_empty_output(self):
-        assert lore_gate._parse_search_output("") == []
+    def test_completed_output_without_entries_is_empty_list(self):
         assert lore_gate._parse_search_output("ok: true\nerror: null\n") == []
+        assert lore_gate._parse_search_output("ok: true\ndata:\n  results[0]:\n  count: 0\n") == []
+
+    def test_error_or_unrecognised_output_is_none(self):
+        # [] is reserved for "completed with no hits"; anything else must not be
+        # remembered as a genuine miss.
+        assert lore_gate._parse_search_output("") is None
+        assert lore_gate._parse_search_output('ok: false\nerror: "backend down"\n') is None
+        assert lore_gate._parse_search_output("some totally changed format\n") is None
+
+
+# Real-shaped lore-axi output captured from the live CLI (ids abbreviated).
+_REAL_KB_GET = (
+    "ok: true\n"
+    "error: null\n"
+    'message: "KB entry: Session 20260620_131227_f7d854 — 2026-06-20 (Summarized)"\n'
+    "env: production\n"
+    "data:\n"
+    "  kb_id: kb_da407edb6a3f\n"
+    "  topic: hermes-conversations\n"
+    "  title: Session 20260620_131227_f7d854 — 2026-06-20 (Summarized)\n"
+    '  content: "The session focused on verifying the hermes-mpm plugin functionality, '
+    "which was confirmed to be working properly.\\n"
+    "Two issues were identified and resolved: a stale gateway process (PID 1462) "
+    "that was killed, and a kanban permission error fixed by changing ownership "
+    'from root to david:david.\\n'
+    "The assistant demonstrated preference for maintaining clean system processes "
+    'and proper file permissions to ensure smooth operation of the Hermes gateway."\n'
+    '  tags[3]: hermes-session,20260620_131227_f7d854,"summarized: true"\n'
+    '  created_at: "2026-06-25T18:02:54.223856+00:00"\n'
+    '  updated_at: "2026-06-25T18:02:54.223856+00:00"\n'
+    "  source_doc: null\n"
+    "  source_section: null\n"
+    "  line_range: null\n"
+    "  author: hermes\n"
+    "  source_type: knowledge-base\n"
+    "  verified: null\n"
+    "  trust_score: 1\n"
+)
+
+_REAL_KB_SEARCH = """ok: true
+error: null
+message: Found 1 KB entries (mode=hybrid)
+env: production
+data:
+  results[1]:
+    - kb_id: kb_b46b99ae3957
+      title: Lore Gate — automatic knowledge grounding for hermes-mpm (2026-07-15)
+      topic: hermes-decisions
+      tags[6]: hermes,lore-gate,hermes-mpm,knowledge-grounding,pre-llm-call,hook
+      author: hermes
+      source_type: null
+      verified: null
+      trust_score: 1
+      score: 0.0015151516
+      rrf_score: 0.15384615384615385
+  count: 1
+  search_mode: hybrid
+  backend: postgres
+"""
 
 
 class TestParseGetContent:
@@ -144,8 +212,19 @@ data:
 """
         content = lore_gate._parse_get_content(output)
         assert content is not None
-        assert "This is the content." in content
-        assert "With multiple lines." in content
+        assert content == "This is the content.\nWith multiple lines.\nAnd more."
+        assert "tags" not in content
+
+    def test_real_kb_get_output_stops_at_tags_line(self):
+        content = lore_gate._parse_get_content(_REAL_KB_GET)
+        assert content is not None
+        assert content.startswith("The session focused on verifying the hermes-mpm plugin")
+        assert content.endswith("smooth operation of the Hermes gateway.")
+        assert content.count("\n") == 2
+        assert "tags" not in content
+        assert "summarized" not in content
+        assert '"' not in content
+        assert "created_at" not in content
 
     def test_multiline_content(self):
         output = """ok: true
@@ -158,11 +237,63 @@ Third line
 """
         content = lore_gate._parse_get_content(output)
         assert content is not None
-        assert "First line" in content
+        assert content == "First line\nSecond line\nThird line"
+        assert "tags" not in content
+
+    def test_content_is_last_key(self):
+        output = 'ok: true\ndata:\n  kb_id: kb_x\n  content: "Tail content."\n'
+        assert lore_gate._parse_get_content(output) == "Tail content."
 
     def test_no_content_field(self):
         output = "ok: true\ndata:\n  kb_id: kb_x\n  title: No content\n"
         assert lore_gate._parse_get_content(output) is None
+
+
+# ── Subprocess wrapper tests ─────────────────────────────────────────────────
+
+
+def _completed(rc, stdout, stderr=""):
+    return MagicMock(returncode=rc, stdout=stdout, stderr=stderr)
+
+
+class TestRunLoreSearch:
+    @patch("hermes_mpm.lore_gate.subprocess.run")
+    def test_real_search_output_parses(self, mock_run):
+        mock_run.return_value = _completed(0, _REAL_KB_SEARCH)
+        results = lore_gate._run_lore_search("q", 5, 10.0)
+        assert results is not None and len(results) == 1
+        assert results[0]["kb_id"] == "kb_b46b99ae3957"
+        assert results[0]["rrf_score"] == "0.15384615384615385"
+
+    @patch("hermes_mpm.lore_gate.subprocess.run")
+    def test_rc_zero_error_payload_is_not_a_completed_search(self, mock_run):
+        mock_run.return_value = _completed(0, 'ok: false\nerror: "backend down"\n')
+        assert lore_gate._run_lore_search("q", 5, 10.0) is None
+
+    @patch("hermes_mpm.lore_gate.subprocess.run")
+    def test_nonzero_exit_is_not_a_completed_search(self, mock_run):
+        mock_run.return_value = _completed(2, "", "error: query is required")
+        assert lore_gate._run_lore_search("q", 5, 10.0) is None
+
+    @patch("hermes_mpm.lore_gate.subprocess.run")
+    def test_timeout_is_not_a_completed_search(self, mock_run):
+        mock_run.side_effect = subprocess.TimeoutExpired("lore-axi", 10.0)
+        assert lore_gate._run_lore_search("q", 5, 10.0) is None
+
+
+class TestRunLoreGet:
+    @patch("hermes_mpm.lore_gate.subprocess.run")
+    def test_real_get_content_excludes_metadata(self, mock_run):
+        mock_run.return_value = _completed(0, _REAL_KB_GET)
+        content = lore_gate._run_lore_get("kb_da407edb6a3f", 5.0)
+        assert content is not None
+        assert content.endswith("smooth operation of the Hermes gateway.")
+        assert "tags" not in content
+
+    @patch("hermes_mpm.lore_gate.subprocess.run")
+    def test_missing_entry_is_none(self, mock_run):
+        mock_run.return_value = _completed(1, "", 'error: "KB entry not found: kb_x"')
+        assert lore_gate._run_lore_get("kb_x", 5.0) is None
 
 
 # ── _format_context tests ───────────────────────────────────────────────────
@@ -268,7 +399,9 @@ class TestLoreGateHandler:
 
     @patch("hermes_mpm.lore_gate._run_lore_get")
     @patch("hermes_mpm.lore_gate._run_lore_search")
-    def test_search_exception_is_not_cached_as_miss(self, mock_search, mock_get):
+    def test_unexpected_exception_is_swallowed_and_not_cached(self, mock_search, mock_get):
+        # An exception escaping the search helper is a plugin bug, not a Lore
+        # miss: it is swallowed, never remembered, and the next turn retries.
         mock_search.side_effect = [
             Exception("boom"),
             [{"kb_id": "kb_1", "title": "Recovered", "topic": "test"}],
@@ -286,16 +419,40 @@ class TestLoreGateHandler:
 
     @patch("hermes_mpm.lore_gate._run_lore_get")
     @patch("hermes_mpm.lore_gate._run_lore_search")
-    def test_incomplete_search_is_not_cached_as_miss(self, mock_search, mock_get):
-        # None = the search did not complete (non-zero exit / timeout), which
-        # must be retried rather than remembered like a genuine empty result.
+    def test_incomplete_search_is_held_for_negative_ttl_then_retried(self, mock_search, mock_get):
+        # None = the search did not complete (non-zero exit / timeout / error
+        # payload), which is remembered only until negative_ttl elapses.
         mock_search.side_effect = [
             None,
             [{"kb_id": "kb_1", "title": "Recovered", "topic": "test"}],
         ]
         mock_get.return_value = "recovered content"
-        handler = lore_gate.make_lore_gate_handler({})
+        handler = lore_gate.make_lore_gate_handler({"lore_gate": {"negative_ttl": 60.0}})
         query = "a substantive question whose first search timed out"
+        clock = _Clock()
+
+        with patch("hermes_mpm.lore_gate.time.monotonic", clock):
+            assert handler(user_message=query, platform="telegram") is None
+            clock.now += 59.0
+            assert handler(user_message=query, platform="telegram") is None
+            assert mock_search.call_count == 1
+            clock.now += 1.0
+            result = handler(user_message=query, platform="telegram")
+
+        assert mock_search.call_count == 2
+        assert result is not None
+        assert "recovered content" in result["context"]
+
+    @patch("hermes_mpm.lore_gate._run_lore_get")
+    @patch("hermes_mpm.lore_gate._run_lore_search")
+    def test_negative_ttl_zero_retries_every_turn(self, mock_search, mock_get):
+        mock_search.side_effect = [
+            None,
+            [{"kb_id": "kb_1", "title": "Recovered", "topic": "test"}],
+        ]
+        mock_get.return_value = "recovered content"
+        handler = lore_gate.make_lore_gate_handler({"lore_gate": {"negative_ttl": 0}})
+        query = "a substantive question with negative caching disabled"
 
         assert handler(user_message=query, platform="telegram") is None
         result = handler(user_message=query, platform="telegram")
@@ -303,6 +460,28 @@ class TestLoreGateHandler:
         assert mock_search.call_count == 2
         assert result is not None
         assert "recovered content" in result["context"]
+
+    @patch("hermes_mpm.lore_gate._run_lore_get")
+    @patch("hermes_mpm.lore_gate._run_lore_search")
+    def test_no_content_fetched_is_held_for_negative_ttl(self, mock_search, mock_get):
+        mock_search.return_value = [{"kb_id": "kb_1", "title": "Empty", "topic": "test"}]
+        mock_get.side_effect = [None, "late content"]
+        handler = lore_gate.make_lore_gate_handler({"lore_gate": {"negative_ttl": 60.0}})
+        query = "a substantive question whose hits carry no content"
+        clock = _Clock()
+
+        with patch("hermes_mpm.lore_gate.time.monotonic", clock):
+            assert handler(user_message=query, platform="telegram") is None
+            clock.now += 30.0
+            assert handler(user_message=query, platform="telegram") is None
+            assert mock_search.call_count == 1
+            assert mock_get.call_count == 1
+            clock.now += 31.0
+            result = handler(user_message=query, platform="telegram")
+
+        assert mock_search.call_count == 2
+        assert result is not None
+        assert "late content" in result["context"]
 
     @patch("hermes_mpm.lore_gate._run_lore_search")
     def test_completed_empty_search_is_cached_as_miss(self, mock_search):
@@ -317,16 +496,26 @@ class TestLoreGateHandler:
 
     @patch("hermes_mpm.lore_gate._run_lore_get")
     @patch("hermes_mpm.lore_gate._run_lore_search")
-    def test_exhausted_budget_skips_gets_and_is_not_cached(self, mock_search, mock_get):
+    def test_exhausted_budget_skips_gets_and_is_held_for_negative_ttl(
+        self, mock_search, mock_get
+    ):
         mock_search.return_value = [{"kb_id": "kb_1", "title": "Too Late", "topic": "test"}]
-        handler = lore_gate.make_lore_gate_handler({"lore_gate": {"total_timeout": 0.0}})
+        handler = lore_gate.make_lore_gate_handler(
+            {"lore_gate": {"total_timeout": 0.0, "negative_ttl": 60.0}}
+        )
         query = "a substantive question with no time budget left"
+        clock = _Clock()
 
-        assert handler(user_message=query, platform="telegram") is None
-        mock_get.assert_not_called()
+        with patch("hermes_mpm.lore_gate.time.monotonic", clock):
+            assert handler(user_message=query, platform="telegram") is None
+            mock_get.assert_not_called()
+            # Inside the window nothing is re-searched; once it elapses, the
+            # turn is retried (still with no budget, so still no kb-get).
+            assert handler(user_message=query, platform="telegram") is None
+            assert mock_search.call_count == 1
+            clock.now += 61.0
+            assert handler(user_message=query, platform="telegram") is None
 
-        # No content was fetched, so nothing may be cached — the next turn retries.
-        assert handler(user_message=query, platform="telegram") is None
         assert mock_search.call_count == 2
         mock_get.assert_not_called()
 

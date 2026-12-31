@@ -1297,6 +1297,74 @@ def test_low1_empty_orchestrator_model_fails_closed(tmp_path, caplog):
     )
 
 
+def test_low1_unknown_orchestrator_lab_tolerated_when_guard_disabled(caplog):
+    """cross_lab_guard=False + missing tiers.main.model: the gate arms normally.
+
+    Why: the knob is the operator's explicit waiver of the independence rule;
+    the unknown-lab check only exists to enforce that rule, so forcing
+    fail-closed here would make the opt-out silently ineffective.
+    What: register_gate must warn that the unknown lab is tolerated, leave the
+    adapter out of fail-closed override, and emit the ACTIVE line.
+    Test: adapter._fail_closed_override is False; warning + ACTIVE line present;
+    a below-tier delegate_task call is not blocked.
+    """
+    import logging
+
+    import hermes_mpm.gate.adapter as _adapter_mod
+    from hermes_mpm.gate import register_gate
+    from hermes_mpm.gate.adapter import set_active_adapter
+
+    registered = {"hooks": {}, "middleware": {}}
+
+    class _Ctx:
+        def register_middleware(self, kind, callback):
+            registered["middleware"][kind] = callback
+
+        def register_hook(self, hook_name, callback):
+            registered["hooks"][hook_name] = callback
+
+    raw = {
+        "hermes_mpm": {
+            "review_gate": {
+                "cross_lab_guard": False,
+                "reviewer": {"model": "deepseek/deepseek-v4-pro"},
+            },
+            # deliberate absence of 'tiers' key
+        }
+    }
+
+    try:
+        with caplog.at_level(logging.DEBUG, logger="hermes_mpm.gate"):
+            register_gate(_Ctx(), raw_config=raw)
+
+        adapter = _adapter_mod._ACTIVE_ADAPTER
+        assert adapter is not None
+        assert adapter._fail_closed_override is False, (
+            "cross_lab_guard=False must NOT fail-closed on an unknown orchestrator lab"
+        )
+        assert "lab independence" not in adapter._fail_closed_reason
+
+        all_messages = " ".join(caplog.messages)
+        assert (
+            "cross-lab guard disabled by config; orchestrator lab unknown is tolerated"
+            in all_messages
+        ), f"must log the tolerated unknown lab; got: {caplog.messages}"
+        assert "cannot verify lab independence" not in all_messages
+
+        active_lines = [m for m in caplog.messages if "review gate: ACTIVE" in m]
+        assert active_lines, "must emit 'review gate: ACTIVE' line"
+        assert "cross_lab_guard=false" in active_lines[0], active_lines[0]
+        assert "orchestrator_lab=(unknown)" in active_lines[0], active_lines[0]
+
+        assert registered["hooks"].get("pre_tool_call") is not None
+        assert registered["middleware"].get("tool_request") is not None
+        hook = registered["hooks"]["pre_tool_call"]
+        res = hook("delegate_task", {"goal": "list status"}, tool_call_id="low1-waived")
+        assert res is None, f"armed gate must let a trivial task through; got {res!r}"
+    finally:
+        set_active_adapter(None)
+
+
 def test_low1_nonempty_orchestrator_model_logs_both_labs(tmp_path, caplog):
     """LOW-1 control: known orchestrator model logs derived labs at startup."""
     import logging
@@ -1548,6 +1616,7 @@ def _make_raw_config(
     orchestrator_model: str = "anthropic/claude-sonnet-4.6",
     gated_tiers: list[str] | None = None,
     fail_closed: bool = True,
+    cross_lab_guard: bool = True,
 ) -> dict:
     """Build a raw config dict for gate-status tests."""
     tiers: dict = {}
@@ -1557,6 +1626,7 @@ def _make_raw_config(
         "review_gate": {
             "enabled": enabled,
             "fail_closed": fail_closed,
+            "cross_lab_guard": cross_lab_guard,
             "reviewer": {"model": reviewer_model},
         }
     }
@@ -1648,6 +1718,46 @@ def test_gate_status_disabled_exits_zero(capsys):
     out = capsys.readouterr().out
     assert rc == 0, f"disabled gate must return exit 0; got {rc}. output: {out}"
     assert "DISABLED" in out, f"disabled gate must print DISABLED; got: {out!r}"
+
+
+def test_gate_status_guard_disabled_same_lab_exits_zero(capsys):
+    """gate-status mirrors register_gate: cross_lab_guard=false + same lab arms, so exit 0."""
+    from hermes_mpm.cli import _gate_status_handler
+
+    raw = _make_raw_config(
+        reviewer_model="deepseek/deepseek-v4-pro",
+        orchestrator_model="deepseek/deepseek-v4-flash",
+        cross_lab_guard=False,
+    )
+    rc = _gate_status_handler(raw)
+    out = capsys.readouterr().out
+    assert rc == 0, f"waived same-lab config must return exit 0; got {rc}. output: {out}"
+    assert "WARN" not in out, f"waived same-lab config must not WARN; got: {out!r}"
+    assert "cross_lab_guard=false" in out, out
+    assert "cross_lab_guard:  false" in out, out
+
+
+def test_gate_status_guard_disabled_unknown_lab_exits_zero(capsys):
+    """gate-status mirrors register_gate: cross_lab_guard=false + no tiers.main.model arms."""
+    from hermes_mpm.cli import _gate_status_handler
+
+    raw = _make_raw_config(orchestrator_model="", cross_lab_guard=False)
+    rc = _gate_status_handler(raw)
+    out = capsys.readouterr().out
+    assert rc == 0, f"waived unknown-lab config must return exit 0; got {rc}. output: {out}"
+    assert "WARN" not in out, f"waived unknown-lab config must not WARN; got: {out!r}"
+    assert "tolerated" in out, out
+
+
+def test_gate_status_unknown_lab_with_guard_enabled_exits_nonzero(capsys):
+    """Control: with the guard on (default), a missing tiers.main.model still WARNs."""
+    from hermes_mpm.cli import _gate_status_handler
+
+    raw = _make_raw_config(orchestrator_model="")
+    rc = _gate_status_handler(raw)
+    out = capsys.readouterr().out
+    assert rc != 0, f"unknown lab with guard on must exit non-zero; got {rc}. output: {out}"
+    assert "WARN" in out, out
 
 
 def test_gate_status_seam_names_listed(capsys):

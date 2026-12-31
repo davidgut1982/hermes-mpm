@@ -17,6 +17,13 @@ of the shipped profile set. It does not support older Hermes releases.
   serial delegations.
 - **Slash commands** (`intent.py`) — `/weather`, `/time`, `/diskfree` and
   `/svcstatus` answer without a model. Plain-language messages go to the model.
+- **Lore grounding** (`lore_gate.py`) — a `pre_llm_call` hook searches the
+  Lore knowledge base (`lore-axi`) before every substantive turn on a platform
+  other than `cli`/`local`, and on every subagent turn, and injects the hits
+  as context. On by default; one network call to the Lore service per searched
+  turn. `lore_gate.enabled: false` turns it off.
+- **Review gate** (`gate/`) — a fail-closed, independent reviewer for
+  high-impact `delegate_task` calls (see `review_gate.*` below).
 - **Profiles** (`profiles.py`) — ships the default set of 22 agent archetypes.
 - **Run tracking** (`runs_db.py`) — every subagent delegation (sync +
   async/background) is recorded to a durable SQLite DB so `hermes mpm runs` can
@@ -95,9 +102,10 @@ See `config.example.yaml` for a complete example.
 
 | Key | Purpose |
 |-----|---------|
-| `tiers.main.model` | The model your session runs on. The review gate needs it: with no value, **every `delegate_task` call is blocked**; with a value from the reviewer's lab, blocked too unless `review_gate.cross_lab_guard` is `false`. |
+| `tiers.main.model` | The model your session runs on. The review gate needs it: with no value, **every `delegate_task` call is blocked** unless `review_gate.cross_lab_guard` is `false`; with a value from the reviewer's lab, blocked too under the same rule. |
 | `review_gate.*` | Independent reviewer for high-impact delegations. On by default. |
-| `review_gate.cross_lab_guard` | Default `true`: a reviewer from the same vendor lab as `tiers.main.model` forces fail-closed. Set `false` to allow a same-lab reviewer (e.g. z.ai GLM reviewing GLM) — you lose reviewer independence. |
+| `review_gate.cross_lab_guard` | Default `true`: a reviewer from the same vendor lab as `tiers.main.model` — or an unknown `tiers.main.model` — forces fail-closed. Set `false` to allow a same-lab reviewer (e.g. z.ai GLM reviewing GLM) — you lose reviewer independence. |
+| `lore_gate.*` | Automatic Lore grounding before each substantive turn (all platforms except `cli`/`local`) and on every subagent turn: runs `lore-axi kb-search`, then up to `max_results` (default 5) `kb-get` calls, and injects up to `max_content_chars` (2400; `max_entry_chars` 800 each) as context. On by default; a network call per searched turn — `enabled: false` turns it off. `skip_platforms` (default `[cli, local]`), `min_query_length` (12), `search_timeout` 10s, `get_timeout` 5s, `total_timeout` 15s for search + gets, `negative_ttl` 60s (how long a miss or failed search is remembered before retrying). |
 | `runs.retention_days` | Run history kept (default 30; `<=0` keeps all). |
 | `tiers`, `profile_tier_map`, `platforms`, keyword lists | Used only by the `hermes mpm routing` dry run. |
 
@@ -204,10 +212,20 @@ src/hermes_mpm/
   routing.py           classify() (used by the routing dry run)
   orchestrator.py      hermes_mpm_orchestrate (parallel fan-out)
   intent.py            the four slash commands
+  lore_gate.py         pre_llm_call Lore grounding hook (kb-search + kb-get)
+  gate/                fail-closed delegate_task review gate
+    __init__.py        register_gate() seam wiring + cross-lab guard
+    config.py          ReviewGateConfig / load_gate_config
+    adapter.py         hook + middleware callbacks, shared evaluate()
+    tiering.py         blast-radius tiers (trivial/standard/elevated/merge_adjacent)
+    verdict.py         fail-closed ALLOW/TIGHTEN/BLOCK parsing
+    tighten.py         tighten-only validation
+    reviewer.py        reviewer HTTP call
+    audit.py           redacting JSONL audit store
   weather_core.py      deterministic Open-Meteo core (vendored)
   cluster_ops_client.py bounded cluster-ops MCP client (vendored)
   runs_db.py           durable SQLite run-tracking + batch telemetry (init/record/sweep/query/purge)
-  cli.py               `hermes mpm` (list-profiles + routing dry-run + runs + parallelism)
+  cli.py               `hermes mpm` (list-profiles + routing dry-run + gate-status + runs + parallelism)
   dashboard/           "MPM Runs" dashboard panel
     manifest.json      panel manifest (tab, icon, entry/css/api wiring)
     plugin_api.py      read-only FastAPI router (/api/plugins/mpm-runs/)
@@ -219,6 +237,9 @@ src/hermes_mpm/
                        / test_turn_batches / test_parallelism_cli
                        / test_dashboard_plugin_api / test_leaf_batch_hint
                        / test_axi_cheatsheet / test_contract_stock
+tests/
+  test_lore_gate.py    parsers, subprocess wrappers and the grounding handler
+  test_weather_core.py
 ```
 
 ## Tests

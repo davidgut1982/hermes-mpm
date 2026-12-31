@@ -22,14 +22,16 @@ Safety: every step is wrapped in try/except — a Lore search failure degrades
 to ``None`` (no injection), never breaks the turn.  The search has its own
 timeout (default 10s), each kb-get 5s, and the whole grounding pass — search
 plus every kb-get — is bounded by ``total_timeout`` (default 15s) so a slow
-Lore server can't stall the turn.  A failed search is not cached, so the next
-turn retries; only a completed search with no hits is remembered as a miss.
+Lore server can't stall the turn.
 
 Throttling: skips messages shorter than ``min_query_length`` (default 12),
 slash commands, async-completion markers, and referential phrases (<=6 words
 without substance keywords).  A per-process LRU cache (default 64 entries,
-keyed by query hash) prevents re-searching identical messages within a
-session.
+keyed by query hash) remembers rendered context for the life of the process.
+A miss — a completed search with no hits, a search that did not complete, or
+no content fetched — is remembered only for ``negative_ttl`` (default 60s), so
+a sustained Lore outage costs at most one search per window per query and
+recovery needs no restart.
 
 Test: ``test_lore_gate.py`` — mock subprocess, assert injection on a
 substantive message; assert None on trivial/short/slash; assert dedup;
@@ -59,6 +61,7 @@ DEFAULT_MAX_ENTRY_CHARS = 800  # per-entry content excerpt
 DEFAULT_SEARCH_TIMEOUT = 10.0  # seconds — lore service is on CT 121 (network round-trip)
 DEFAULT_GET_TIMEOUT = 5.0  # seconds — per-entry kb-get timeout
 DEFAULT_TOTAL_TIMEOUT = 15.0  # seconds — search + all kb-gets combined
+DEFAULT_NEGATIVE_TTL = 60.0  # seconds — how long a miss or failed search is remembered
 DEFAULT_CACHE_SIZE = 64  # LRU entries per process
 DEFAULT_SKIP_PLATFORMS: frozenset[str] = frozenset({"cli", "local"})
 # Platforms where the lore gate ALWAYS fires (subagents are the biggest gap).
@@ -138,8 +141,23 @@ _LORE_AXI = os.environ.get("LORE_AXI_PATH") or _find_lore_axi()
 # ── LRU cache for dedup ──────────────────────────────────────────────────────
 
 
+class _NegativeEntry:
+    """A remembered miss; valid until ``expires_at`` on the monotonic clock."""
+
+    __slots__ = ("expires_at",)
+
+    def __init__(self, expires_at: float) -> None:
+        self.expires_at = expires_at
+
+
 class _QueryCache:
-    """Per-process LRU cache keyed by query hash → result or None sentinel."""
+    """Per-process LRU cache keyed by query hash.
+
+    A hit maps to the rendered context string.  A miss (completed search with
+    no hits, a search that did not complete, or no content fetched) maps to a
+    ``_NegativeEntry`` that suppresses re-searching only until its TTL has
+    elapsed, after which the query is searched again.
+    """
 
     _SENTINEL_MISS = object()
 
@@ -149,13 +167,25 @@ class _QueryCache:
 
     def get(self, key: str) -> Any:
         if key in self._store:
+            entry = self._store[key]
+            if isinstance(entry, _NegativeEntry) and entry.expires_at <= time.monotonic():
+                del self._store[key]
+                return self._SENTINEL_MISS
             self._store.move_to_end(key)
-            return self._store[key]
+            return entry
         return self._SENTINEL_MISS
 
     def put(self, key: str, value: Any) -> None:
         self._store[key] = value
         self._store.move_to_end(key)
+        self._evict()
+
+    def put_negative(self, key: str, ttl: float) -> None:
+        self._store[key] = _NegativeEntry(time.monotonic() + ttl)
+        self._store.move_to_end(key)
+        self._evict()
+
+    def _evict(self) -> None:
         while len(self._store) > self._capacity:
             self._store.popitem(last=False)
 
@@ -173,8 +203,9 @@ def _run_lore_search(
 
     Returns a list of dicts with at least ``kb_id``, ``title``, ``topic``,
     ``score``.  Returns ``[]`` only when the search completed with no hits;
-    returns None when it did not complete (non-zero exit, timeout or
-    exception) so the caller retries instead of remembering a miss.
+    returns None when it did not complete (non-zero exit, timeout, exception,
+    or an error / unrecognised payload) so the caller does not remember a
+    genuine miss.
     """
     try:
         proc = subprocess.run(
@@ -223,9 +254,13 @@ def _run_lore_get(kb_id: str, timeout: float) -> Optional[str]:
 # Match lines like "  kb_id: kb_abc123" or "  title: Some Title"
 _KV_LINE_RE = re.compile(r"^\s{2,}(\w[\w_]*)\s*:\s*(.*)$")
 _RESULT_ITEM_RE = re.compile(r"^\s*-\s+kb_id:\s*(\S+)", re.MULTILINE)
+# A sibling of ``content`` in kb-get output: two-space indent, a key, an
+# optional ``[N]`` count suffix, a colon — e.g. ``  tags[3]:`` or ``  author:``.
+_SIBLING_KEY_RE = re.compile(r"^\s{2}\w+(\[\d+\])?:")
+_OK_LINE_RE = re.compile(r"^ok:\s*(\S+)")
 
 
-def _parse_search_output(output: str) -> list[dict[str, Any]]:
+def _parse_search_output(output: str) -> Optional[list[dict[str, Any]]]:
     """Parse lore-axi kb-search YAML-ish output into a list of result dicts.
 
     The output format (from lore-axi) is a flat YAML-like structure::
@@ -240,9 +275,14 @@ def _parse_search_output(output: str) -> list[dict[str, Any]]:
             - kb_id: ...
 
     We extract each ``- kb_id:`` entry and its following key-value lines.
+    Returns ``[]`` when the search completed with no hits (``ok: true`` and/or
+    a ``results`` section); returns None for an ``ok: false`` error payload or
+    an output that shows neither, so that it is not remembered as a miss.
     """
     results: list[dict[str, Any]] = []
     in_results = False
+    completed = False
+    failed = False
     current: dict[str, Any] | None = None
 
     for line in output.splitlines():
@@ -251,9 +291,16 @@ def _parse_search_output(output: str) -> list[dict[str, Any]]:
         # Detect results section.
         if stripped.startswith("results[") or stripped == "results:":
             in_results = True
+            completed = True
             continue
 
         if not in_results:
+            m_ok = _OK_LINE_RE.match(stripped)
+            if m_ok:
+                if m_ok.group(1).lower() == "true":
+                    completed = True
+                else:
+                    failed = True
             continue
 
         # New entry starts with "- kb_id:"
@@ -277,53 +324,36 @@ def _parse_search_output(output: str) -> list[dict[str, Any]]:
     if current is not None:
         results.append(current)
 
+    if failed or not completed:
+        return None
     return results
 
 
 def _parse_get_content(output: str) -> Optional[str]:
     """Extract the ``content:`` field from lore-axi kb-get output.
 
-    The content field can span many lines.  We look for ``content:`` and
-    capture everything up to the next top-level key (``tags``, ``created_at``,
-    etc.) or end of output.  The value may be a quoted string with embedded
-    ``\\n`` escape sequences.
+    lore-axi prints ``content:`` as one quoted line with ``\\\\n`` escapes,
+    followed by sibling keys (``tags[3]:``, ``created_at:``, ...).  The quoted
+    value is taken from its own line only, so a following metadata line can
+    never be mistaken for content.  An unquoted block runs until the next
+    sibling key or the end of output.
     """
-    # Find the content: line
-    m = re.search(r"^  content:\s*(.*)$", output, re.MULTILINE)
+    m = re.search(r"^  content:([^\n]*)\n?", output, re.MULTILINE)
     if not m:
         return None
 
     raw = m.group(1).strip()
 
-    # If it starts with a quote, it's a single-line quoted string with \n escapes
     if raw.startswith('"'):
-        # Find the closing quote (may have escaped quotes inside)
-        # Take everything until the next unescaped quote at end of line or
-        # until a line that looks like a new top-level key
-        lines = [raw]
-        for line in output[m.end():].splitlines():
-            stripped = line.strip()
-            # A new top-level key (2-space indent + word: pattern that's NOT
-            # part of content continuation)
-            if re.match(r"^\s{2}(?:tags|created_at|updated_at|source_doc|author|source_type|verified|trust_score|kb_id|topic|title)\s*:", line):
-                break
-            lines.append(line)
-        full = "\n".join(lines)
-        # Unescape: remove surrounding quotes, replace literal \n with newlines
-        full = full.strip()
-        if full.startswith('"'):
-            full = full[1:]
+        full = raw[1:]
         if full.endswith('"'):
             full = full[:-1]
-        # Replace escape sequences
-        full = full.replace("\\n", "\n").replace('\\"', '"').replace("\\'", "'")
-        return full
+        return full.replace("\\n", "\n").replace('\\"', '"').replace("\\'", "'")
 
-    # Unquoted — could be a block or inline.  Take until next key.
     if raw:
         lines = [raw]
         for line in output[m.end():].splitlines():
-            if re.match(r"^\s{2}(?:tags|created_at|updated_at|source_doc|author|source_type|verified|trust_score|kb_id|topic|title)\s*:", line):
+            if _SIBLING_KEY_RE.match(line):
                 break
             lines.append(line)
         return "\n".join(lines)
@@ -469,9 +499,9 @@ def make_lore_gate_handler(
     5. Returns ``{"context": ...}`` with the grounded knowledge, or None.
 
     Any error is logged and swallowed (returns None → no injection, turn
-    proceeds normally).  Only a completed search with no hits is cached as a
-    miss; a search or content fetch that did not complete is retried on the
-    next turn rather than suppressed for the life of the process.
+    proceeds normally).  A miss — a failed or empty search, or no content
+    fetched — is remembered for ``negative_ttl`` seconds (default 60) and then
+    searched again; a rendered context is cached for the life of the process.
 
     Test: build with enabled=False → always returns None; with a fake config
     + mocked subprocess → asserts injection format and dedup behavior.
@@ -489,6 +519,7 @@ def make_lore_gate_handler(
     search_timeout: float = float(gate_cfg.get("search_timeout", DEFAULT_SEARCH_TIMEOUT))
     get_timeout: float = float(gate_cfg.get("get_timeout", DEFAULT_GET_TIMEOUT))
     total_timeout: float = float(gate_cfg.get("total_timeout", DEFAULT_TOTAL_TIMEOUT))
+    negative_ttl: float = max(0.0, float(gate_cfg.get("negative_ttl", DEFAULT_NEGATIVE_TTL)))
     skip_platforms: frozenset[str] = frozenset(
         gate_cfg.get("skip_platforms") or DEFAULT_SKIP_PLATFORMS
     )
@@ -508,17 +539,15 @@ def make_lore_gate_handler(
             query_hash = hashlib.sha256(query.lower().encode()).hexdigest()[:16]
             cached = _cache.get(query_hash)
             if cached is not _QueryCache._SENTINEL_MISS:
-                if cached is None:
-                    return None  # prior search found nothing
+                if isinstance(cached, _NegativeEntry):
+                    return None  # recent miss — re-searched once negative_ttl elapses
                 return {"context": cached}
 
             # Search Lore.
             deadline = time.monotonic() + total_timeout
             results = _run_lore_search(query, max_results, min(search_timeout, total_timeout))
-            if results is None:
-                return None  # search did not complete — not cached, retried next turn
-            if not results:
-                _cache.put(query_hash, None)
+            if results is None or not results:
+                _cache.put_negative(query_hash, negative_ttl)
                 return None
 
             # Fetch full content for each result (search returns metadata only).
@@ -541,7 +570,8 @@ def make_lore_gate_handler(
             # Format and inject.
             context = _format_context(results, max_content_chars, max_entry_chars)
             if not context:
-                return None  # no content fetched — not cached, retried next turn
+                _cache.put_negative(query_hash, negative_ttl)
+                return None
             _cache.put(query_hash, context)
 
             logger.info(

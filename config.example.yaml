@@ -45,8 +45,8 @@ delegation:
 hermes_mpm:
   # Model tiers. `tiers.main.model` must name the model your session actually
   # runs on: the review gate uses it to prove the reviewer comes from another
-  # lab, and blocks every delegate_task when it is missing or the lab matches.
-  # The other tiers are used only by the `hermes mpm routing` dry run.
+  # lab, and blocks every delegate_task when it is missing or the lab matches
+  # — unless review_gate.cross_lab_guard is false.
   tiers:
     main:
       model: "z-ai/glm-5"
@@ -77,3 +77,20 @@ hermes_mpm:
       base_url: https://openrouter.ai/api/v1
       api_key_env: OPENROUTER_API_KEY
       timeout: 30
+
+  # Automatic Lore grounding (pre_llm_call). Before every substantive turn on
+  # a platform other than cli/local, and on every subagent turn, the plugin
+  # runs `lore-axi kb-search` and fetches the top hits, then injects them as
+  # context. Each is a network call to the Lore service; set enabled: false to
+  # turn the hook off.
+  lore_gate:
+    enabled: true
+    skip_platforms: [cli, local]
+    min_query_length: 12     # shorter messages (without a substance keyword) are skipped
+    max_results: 5           # KB entries to inject at most
+    max_content_chars: 2400  # total injection budget
+    max_entry_chars: 800     # per-entry excerpt
+    search_timeout: 10       # seconds per kb-search
+    get_timeout: 5           # seconds per kb-get
+    total_timeout: 15        # seconds for search + all kb-gets combined
+    negative_ttl: 60         # seconds a miss or failed search is remembered (0 = retry every turn)
