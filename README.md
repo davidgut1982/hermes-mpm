@@ -20,8 +20,9 @@ of the shipped profile set. It does not support older Hermes releases.
 - **Lore grounding** (`lore_gate.py`) — a `pre_llm_call` hook searches the
   Lore knowledge base (`lore-axi`) before every substantive turn on a platform
   other than `cli`/`local`, and on every subagent turn, and injects the hits
-  as context. On by default; one network call to the Lore service per searched
-  turn. `lore_gate.enabled: false` turns it off.
+  as context. On by default; one `kb-search` plus up to `max_results` `kb-get`
+  network calls per uncached query (see `lore_gate.*` below).
+  `lore_gate.enabled: false` turns it off.
 - **Review gate** (`gate/`) — a fail-closed, independent reviewer for
   high-impact `delegate_task` calls (see `review_gate.*` below).
 - **Profiles** (`profiles.py`) — ships the default set of 22 agent archetypes.
@@ -34,8 +35,10 @@ of the shipped profile set. It does not support older Hermes releases.
   of tool-emitting turns that batched more than one call — from a durable
   SELECT/GROUP BY, not a fragile classifier.
 - **CLI** — `hermes mpm list-profiles`, `hermes mpm routing "<msg>"`
-  (dry-run classifier), `hermes mpm runs` (tracked-run table), and
-  `hermes mpm parallelism` (tool-call batch rate, overall + per-model).
+  (dry-run classifier), `hermes mpm gate-status` (static review-gate check:
+  labs, `cross_lab_guard`, exit 0 on OK/DISABLED), `hermes mpm runs`
+  (tracked-run table), and `hermes mpm parallelism` (tool-call batch rate,
+  overall + per-model).
 - **Dashboard panel** (`dashboard/`) — an "MPM Runs" tab for the Hermes
   dashboard that surfaces the same run history in the browser via a
   **read-only** API, so an operator can watch live/finished subagent runs
@@ -93,8 +96,9 @@ delegation:
 pip install -e .
 ```
 
-Enable + configure in `config.yaml` (see the schema below). Confirm with
-`hermes plugins list` and `hermes mpm routing "is plex up?" --platform telegram`.
+Enable + configure in `config.yaml` (see the table below and
+`config.example.yaml`). Confirm with `hermes plugins list` and
+`hermes mpm routing "is plex up?" --platform telegram`.
 
 ## Configuration (`hermes_mpm` block)
 
@@ -105,7 +109,7 @@ See `config.example.yaml` for a complete example.
 | `tiers.main.model` | The model your session runs on. The review gate needs it: with no value, **every `delegate_task` call is blocked** unless `review_gate.cross_lab_guard` is `false`; with a value from the reviewer's lab, blocked too under the same rule. |
 | `review_gate.*` | Independent reviewer for high-impact delegations. On by default. |
 | `review_gate.cross_lab_guard` | Default `true`: a reviewer from the same vendor lab as `tiers.main.model` — or an unknown `tiers.main.model` — forces fail-closed. Set `false` to allow a same-lab reviewer (e.g. z.ai GLM reviewing GLM) — you lose reviewer independence. |
-| `lore_gate.*` | Automatic Lore grounding before each substantive turn (all platforms except `cli`/`local`) and on every subagent turn: runs `lore-axi kb-search`, then up to `max_results` (default 5) `kb-get` calls, and injects up to `max_content_chars` (2400; `max_entry_chars` 800 each) as context. On by default; a network call per searched turn — `enabled: false` turns it off. `skip_platforms` (default `[cli, local]`; `[]` grounds every platform, cli/local included), `min_query_length` (12), `search_timeout` 10s, `get_timeout` 5s, `total_timeout` 15s for search + gets, `negative_ttl` 60s (how long a miss or failed search is remembered before retrying). |
+| `lore_gate.*` | Automatic Lore grounding before each substantive turn (all platforms except `cli`/`local`) and on every subagent turn: runs `lore-axi kb-search`, then up to `max_results` (default 5) `kb-get` calls — each a network call to the Lore service, together bounded by `total_timeout` — and injects up to `max_content_chars` (2400; `max_entry_chars` 800 each) as context. On by default; `enabled: false` turns it off. `skip_platforms` (default `[cli, local]`; `[]` grounds every platform, cli/local included), `min_query_length` (12), `search_timeout` 10s, `get_timeout` 5s, `total_timeout` 15s for search + gets, `negative_ttl` 60s (how long a miss or failed search is remembered before retrying). |
 | `runs.retention_days` | Run history kept (default 30; `<=0` keeps all). |
 | `tiers`, `profile_tier_map`, `platforms`, keyword lists | Used only by the `hermes mpm routing` dry run. |
 
@@ -161,7 +165,7 @@ a `--limit` below 1 is rejected with a stderr error and exit code 2, rather than
 silently dumping an over-broad list.
 
 Retention defaults to 30 days; override it with `hermes_mpm.runs.retention_days`
-(see the configuration schema). It purges both ended runs and old `turn_batches`
+(see the configuration table). It purges both ended runs and old `turn_batches`
 rows past the cutoff. A non-positive value disables purging.
 
 ### Parallelism telemetry

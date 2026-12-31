@@ -444,7 +444,6 @@ def _format_context(
     total = 0
 
     for entry in results:
-        kb_id = entry.get("kb_id", "?")
         title = entry.get("title", "(untitled)")
         topic = entry.get("topic", "")
         content = entry.get("_content") or ""  # fetched via kb-get
