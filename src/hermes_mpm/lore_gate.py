@@ -520,8 +520,9 @@ def make_lore_gate_handler(
     get_timeout: float = float(gate_cfg.get("get_timeout", DEFAULT_GET_TIMEOUT))
     total_timeout: float = float(gate_cfg.get("total_timeout", DEFAULT_TOTAL_TIMEOUT))
     negative_ttl: float = max(0.0, float(gate_cfg.get("negative_ttl", DEFAULT_NEGATIVE_TTL)))
+    skip_cfg = gate_cfg.get("skip_platforms")
     skip_platforms: frozenset[str] = frozenset(
-        gate_cfg.get("skip_platforms") or DEFAULT_SKIP_PLATFORMS
+        skip_cfg if isinstance(skip_cfg, (list, tuple)) else DEFAULT_SKIP_PLATFORMS
     )
 
     def handler(**kw) -> Optional[Dict[str, Any]]:

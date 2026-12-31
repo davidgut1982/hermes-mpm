@@ -364,6 +364,21 @@ class TestLoreGateHandler:
         assert handler(user_message="/new", platform="telegram") is None
 
     @patch("hermes_mpm.lore_gate._run_lore_search")
+    def test_empty_skip_platforms_fires_on_cli(self, mock_search):
+        mock_search.return_value = []
+        opt_in = lore_gate.make_lore_gate_handler({"lore_gate": {"skip_platforms": []}})
+
+        assert opt_in(user_message="a substantive cli question", platform="cli") is None
+        mock_search.assert_called_once()
+
+    @patch("hermes_mpm.lore_gate._run_lore_search")
+    def test_non_list_skip_platforms_falls_back_to_default(self, mock_search):
+        handler = lore_gate.make_lore_gate_handler({"lore_gate": {"skip_platforms": "cli"}})
+
+        assert handler(user_message="a substantive cli question", platform="cli") is None
+        mock_search.assert_not_called()
+
+    @patch("hermes_mpm.lore_gate._run_lore_search")
     @patch("hermes_mpm.lore_gate._run_lore_get")
     def test_substantive_message_injects_context(self, mock_get, mock_search):
         mock_search.return_value = [

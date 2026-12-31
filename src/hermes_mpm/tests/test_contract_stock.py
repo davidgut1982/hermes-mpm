@@ -69,7 +69,13 @@ def _config(backend: str | None, mpm: dict, engineer: dict | None = None) -> dic
     return {
         "plugins": {
             "enabled": ["advanced-delegation", "hermes_mpm"],
-            "entries": {"hermes_mpm": {"review_gate": {"enabled": False}, **mpm}},
+            "entries": {
+                "hermes_mpm": {
+                    "review_gate": {"enabled": False},
+                    "lore_gate": {"enabled": False},
+                    **mpm,
+                }
+            },
         },
         "delegation": delegation,
     }
