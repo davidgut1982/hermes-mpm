@@ -290,6 +290,117 @@ def test_cross_lab_same_lab_fail_closed(tmp_path):
     assert "cross-lab" in res.get("message", "").lower()
 
 
+def test_cross_lab_guard_disabled_allows_same_lab(tmp_path):
+    """cross_lab_guard=False: same-lab reviewer is allowed (gate armed normally)."""
+    from hermes_mpm.gate import register_gate
+    import hermes_mpm.gate.adapter as _adapter_mod
+
+    registered = {"hooks": {}, "middleware": {}}
+
+    class _Ctx:
+        def register_middleware(self, kind, callback):
+            registered["middleware"][kind] = callback
+
+        def register_hook(self, hook_name, callback):
+            registered["hooks"][hook_name] = callback
+
+    raw = {
+        "hermes_mpm": {
+            "review_gate": {
+                "cross_lab_guard": False,
+                "reviewer": {"model": "deepseek/deepseek-v4-pro"},
+            },
+            "tiers": {"main": {"model": "deepseek/deepseek-v4-flash"}},
+        }
+    }
+    try:
+        register_gate(_Ctx(), raw_config=raw)
+        assert registered["hooks"].get("pre_tool_call") is not None
+        adapter = _adapter_mod._ACTIVE_ADAPTER
+        assert adapter is not None
+        assert adapter._fail_closed_override is False, (
+            "cross_lab_guard=False must NOT put the gate in fail-closed override"
+        )
+        # The adapter substitutes a placeholder reason when none is supplied; what
+        # matters is that the real cross-lab block reason was never set.
+        assert "share lab" not in adapter._fail_closed_reason
+    finally:
+        from hermes_mpm.gate.adapter import set_active_adapter
+
+        set_active_adapter(None)
+
+
+def test_cross_lab_guard_enabled_same_lab_fail_closed(tmp_path):
+    """cross_lab_guard=True: same-lab reviewer triggers fail-closed override."""
+    from hermes_mpm.gate import register_gate
+    import hermes_mpm.gate.adapter as _adapter_mod
+
+    registered = {"hooks": {}, "middleware": {}}
+
+    class _Ctx:
+        def register_middleware(self, kind, callback):
+            registered["middleware"][kind] = callback
+
+        def register_hook(self, hook_name, callback):
+            registered["hooks"][hook_name] = callback
+
+    raw = {
+        "hermes_mpm": {
+            "review_gate": {
+                "cross_lab_guard": True,
+                "reviewer": {"model": "deepseek/deepseek-v4-pro"},
+            },
+            "tiers": {"main": {"model": "deepseek/deepseek-v4-flash"}},
+        }
+    }
+    try:
+        register_gate(_Ctx(), raw_config=raw)
+        adapter = _adapter_mod._ACTIVE_ADAPTER
+        assert adapter is not None
+        assert adapter._fail_closed_override is True
+        assert "cross-lab" in adapter._fail_closed_reason.lower()
+    finally:
+        from hermes_mpm.gate.adapter import set_active_adapter
+
+        set_active_adapter(None)
+
+
+def test_cross_lab_guard_default_active_when_absent(tmp_path):
+    """Key absent: guard defaults to active — same-lab still fails closed."""
+    from hermes_mpm.gate import register_gate
+    import hermes_mpm.gate.adapter as _adapter_mod
+
+    registered = {"hooks": {}, "middleware": {}}
+
+    class _Ctx:
+        def register_middleware(self, kind, callback):
+            registered["middleware"][kind] = callback
+
+        def register_hook(self, hook_name, callback):
+            registered["hooks"][hook_name] = callback
+
+    raw = {
+        "hermes_mpm": {
+            "review_gate": {
+                "reviewer": {"model": "deepseek/deepseek-v4-pro"},
+            },
+            "tiers": {"main": {"model": "deepseek/deepseek-v4-flash"}},
+        }
+    }
+    try:
+        register_gate(_Ctx(), raw_config=raw)
+        adapter = _adapter_mod._ACTIVE_ADAPTER
+        assert adapter is not None
+        assert adapter._fail_closed_override is True, (
+            "cross_lab_guard absent must default to active (fail-closed)"
+        )
+        assert "cross-lab" in adapter._fail_closed_reason.lower()
+    finally:
+        from hermes_mpm.gate.adapter import set_active_adapter
+
+        set_active_adapter(None)
+
+
 def test_cross_lab_different_lab_normal(tmp_path):
     from hermes_mpm.gate import derive_lab, register_gate
 

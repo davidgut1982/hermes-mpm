@@ -65,6 +65,9 @@ hermes_mpm:
   review_gate:
     enabled: true
     fail_closed: true
+    # Set false to allow a reviewer from the same lab as tiers.main.model
+    # (e.g. z.ai GLM reviewing GLM) — you lose reviewer independence.
+    cross_lab_guard: true
     gated_tiers:
       - elevated
       - merge_adjacent

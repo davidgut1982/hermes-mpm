@@ -95,8 +95,9 @@ See `config.example.yaml` for a complete example.
 
 | Key | Purpose |
 |-----|---------|
-| `tiers.main.model` | The model your session runs on. The review gate needs it: with no value, or one from the reviewer's lab, **every `delegate_task` call is blocked**. |
+| `tiers.main.model` | The model your session runs on. The review gate needs it: with no value, **every `delegate_task` call is blocked**; with a value from the reviewer's lab, blocked too unless `review_gate.cross_lab_guard` is `false`. |
 | `review_gate.*` | Independent reviewer for high-impact delegations. On by default. |
+| `review_gate.cross_lab_guard` | Default `true`: a reviewer from the same vendor lab as `tiers.main.model` forces fail-closed. Set `false` to allow a same-lab reviewer (e.g. z.ai GLM reviewing GLM) — you lose reviewer independence. |
 | `runs.retention_days` | Run history kept (default 30; `<=0` keeps all). |
 | `tiers`, `profile_tier_map`, `platforms`, keyword lists | Used only by the `hermes mpm routing` dry run. |
 

@@ -3,6 +3,8 @@
 Why: Wires the gate into the two Hermes plugin seams (tool_request middleware +
 pre_tool_call hook) with a cross-lab startup guard so a reviewer from the same
 lab as the orchestrator can never quietly rubber-stamp its own family's output.
+This guard can be disabled via ``cross_lab_guard: false`` in the review_gate
+config block (explicitly allowing a same-lab reviewer).
 What: ``register_gate(ctx)`` reads config, derives orchestrator/reviewer labs,
 builds the adapter (in fail-closed-override mode if same-lab or if a seam fails
 to register), and registers the seams. ``derive_lab`` maps a model id to a
@@ -147,13 +149,19 @@ def register_gate(ctx, *, raw_config: dict | None = None) -> None:
     fail_closed_override = False
     fail_closed_reason = ""
 
-    if same_lab:
+    if same_lab and cfg.cross_lab_guard:
         fail_closed_override = True
         fail_closed_reason = (
             f"cross-lab guard: orchestrator and reviewer share lab "
             f"'{orchestrator_lab}' — blocking all delegate_task"
         )
         logger.warning("hermes-mpm gate: %s", fail_closed_reason)
+    elif same_lab:
+        logger.warning(
+            "hermes-mpm gate: cross-lab guard DISABLED by config — "
+            "reviewer and orchestrator share lab '%s'",
+            orchestrator_lab,
+        )
 
     # LOW-1: if orchestrator lab cannot be determined, lab independence is
     # unverifiable. Fail closed rather than run open without the guard.
