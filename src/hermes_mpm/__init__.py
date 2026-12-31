@@ -1028,6 +1028,8 @@ def register(ctx) -> None:
 
     # 2) Model routing. hermes v1.1 ignores a model bundle returned by
     #    pre_llm_call, so no routing hook is registered; say so if it was asked for.
+    #    routing.make_pre_llm_call_handler is kept for a future engine that
+    #    honours bundles (covered by test_routing.py) and is not wired here.
     if not cfg.get("follow_default_model", True):
         logger.warning(
             "hermes-mpm: follow_default_model: false has no effect on hermes v1.1; the "

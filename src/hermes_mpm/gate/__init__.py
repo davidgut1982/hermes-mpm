@@ -33,6 +33,8 @@ __all__ = [
 ]
 
 # Provider/prefix -> canonical lab. Checked in order; first match wins.
+# Z.ai, Zhipu AI and GLM are ONE vendor: every spelling must resolve to the
+# same lab or a same-vendor reviewer slips past the cross-lab guard.
 _LAB_PREFIXES = (
     ("deepseek", "deepseek"),
     ("openai", "openai"),
@@ -44,8 +46,9 @@ _LAB_PREFIXES = (
     ("llama", "meta"),
     ("z.ai", "z.ai"),
     ("zai", "z.ai"),
-    ("glm", "zhipu"),
-    ("zhipu", "zhipu"),
+    ("z-ai", "z.ai"),
+    ("glm", "z.ai"),
+    ("zhipu", "z.ai"),
     ("qwen", "alibaba"),
     ("mistral", "mistral"),
     ("google", "google"),
@@ -58,7 +61,8 @@ def derive_lab(model: str) -> str:
 
     Why: The cross-lab guard compares orchestrator vs reviewer lab.
     What: Uses the provider prefix (before '/') first, then substring matches.
-    Test: deepseek/* -> deepseek; anthropic/* or claude-* -> anthropic; glm-* -> zhipu.
+    Test: deepseek/* -> deepseek; anthropic/* or claude-* -> anthropic;
+    z.ai/*, zai/*, z-ai/*, glm-* and zhipu/* -> z.ai.
     """
     if not model:
         return ""
@@ -228,10 +232,11 @@ def register_gate(ctx, *, raw_config: dict | None = None) -> None:
     # summary so operators can SEE what was armed at a glance without reading config.
     logger.info(
         "review gate: ACTIVE (reviewer=%s lab=%s, orchestrator_lab=%s, "
-        "gated_tiers=%s, fail_closed=%s)",
+        "cross_lab_guard=%s, gated_tiers=%s, fail_closed=%s)",
         cfg.reviewer_model,
         reviewer_lab,
         orchestrator_lab or "(unknown)",
+        str(cfg.cross_lab_guard).lower(),
         cfg.gated_tiers,
         str(cfg.fail_closed).lower(),
     )

@@ -401,11 +401,13 @@ def make_pre_llm_call_handler(
     metadata path and for the opt-in tier-routing mode.
 
     Opt-in tier-routing — ``follow_default_model: false``:
-    Restores the original behaviour: the handler classifies the request, resolves
-    the tier bundle, and RETURNS ``{model, provider, api_key, base_url,
-    api_mode}`` so the engine swaps the model. It defers to an operator's manual
-    ``/model`` pin (the durable ``agent._user_model_pin`` flag, with a name
-    heuristic as fallback).
+    The handler classifies the request, resolves the tier bundle, and RETURNS
+    ``{model, provider, api_key, base_url, api_mode}`` for an engine that
+    honours model bundles. It defers to an operator's manual ``/model`` pin
+    (the durable ``agent._user_model_pin`` flag, with a name heuristic as
+    fallback). hermes v1.1 ignores a bundle returned by ``pre_llm_call``, so
+    ``register()`` does NOT wire this handler into the plugin; it is kept for
+    a future engine that honours bundles and is covered by test_routing.py.
 
     Any error is logged and swallowed in both modes (returns None → the turn
     proceeds on the profile model).

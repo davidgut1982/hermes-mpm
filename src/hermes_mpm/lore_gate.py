@@ -19,8 +19,11 @@ On each turn it:
 5. Injects a compact ``[LORE CONTEXT]`` block as ``{"context": ...}``.
 
 Safety: every step is wrapped in try/except — a Lore search failure degrades
-to ``None`` (no injection), never breaks the turn.  The subprocess call has
-a timeout (default 5s) so a slow Lore server can't stall the turn.
+to ``None`` (no injection), never breaks the turn.  The search has its own
+timeout (default 10s), each kb-get 5s, and the whole grounding pass — search
+plus every kb-get — is bounded by ``total_timeout`` (default 15s) so a slow
+Lore server can't stall the turn.  A failed search is not cached, so the next
+turn retries; only a completed search with no hits is remembered as a miss.
 
 Throttling: skips messages shorter than ``min_query_length`` (default 12),
 slash commands, async-completion markers, and referential phrases (<=6 words
@@ -40,6 +43,7 @@ import logging
 import os
 import re
 import subprocess
+import time
 from collections import OrderedDict
 from typing import Any, Callable, Dict, Optional
 
@@ -54,6 +58,7 @@ DEFAULT_MAX_CONTENT_CHARS = 2400  # total injection budget (all entries combined
 DEFAULT_MAX_ENTRY_CHARS = 800  # per-entry content excerpt
 DEFAULT_SEARCH_TIMEOUT = 10.0  # seconds — lore service is on CT 121 (network round-trip)
 DEFAULT_GET_TIMEOUT = 5.0  # seconds — per-entry kb-get timeout
+DEFAULT_TOTAL_TIMEOUT = 15.0  # seconds — search + all kb-gets combined
 DEFAULT_CACHE_SIZE = 64  # LRU entries per process
 DEFAULT_SKIP_PLATFORMS: frozenset[str] = frozenset({"cli", "local"})
 # Platforms where the lore gate ALWAYS fires (subagents are the biggest gap).
@@ -163,11 +168,13 @@ _cache = _QueryCache(DEFAULT_CACHE_SIZE)
 
 def _run_lore_search(
     query: str, limit: int, timeout: float
-) -> list[dict[str, Any]]:
+) -> Optional[list[dict[str, Any]]]:
     """Run ``lore-axi kb-search`` and parse the YAML-ish output into a list.
 
     Returns a list of dicts with at least ``kb_id``, ``title``, ``topic``,
-    ``score``.  Returns [] on any error or empty result.
+    ``score``.  Returns ``[]`` only when the search completed with no hits;
+    returns None when it did not complete (non-zero exit, timeout or
+    exception) so the caller retries instead of remembering a miss.
     """
     try:
         proc = subprocess.run(
@@ -179,14 +186,14 @@ def _run_lore_search(
         )
         if proc.returncode != 0:
             logger.debug("lore_gate: kb-search rc=%d: %s", proc.returncode, proc.stderr[:200])
-            return []
+            return None
         return _parse_search_output(proc.stdout)
     except subprocess.TimeoutExpired:
         logger.debug("lore_gate: kb-search timed out (%.1fs)", timeout)
-        return []
+        return None
     except Exception as exc:
         logger.debug("lore_gate: kb-search error: %s", exc)
-        return []
+        return None
 
 
 def _run_lore_get(kb_id: str, timeout: float) -> Optional[str]:
@@ -457,11 +464,14 @@ def make_lore_gate_handler(
     1. Extracts the query from the turn's user_message / goal.
     2. Filters trivial messages.
     3. Checks the LRU cache for a prior search of this query.
-    4. Runs ``lore-axi kb-search`` then ``lore-axi kb-get`` for top results.
+    4. Runs ``lore-axi kb-search`` then ``lore-axi kb-get`` for top results,
+       all within one wall-clock budget (``total_timeout``).
     5. Returns ``{"context": ...}`` with the grounded knowledge, or None.
 
     Any error is logged and swallowed (returns None → no injection, turn
-    proceeds normally).
+    proceeds normally).  Only a completed search with no hits is cached as a
+    miss; a search or content fetch that did not complete is retried on the
+    next turn rather than suppressed for the life of the process.
 
     Test: build with enabled=False → always returns None; with a fake config
     + mocked subprocess → asserts injection format and dedup behavior.
@@ -478,6 +488,7 @@ def make_lore_gate_handler(
     max_entry_chars: int = int(gate_cfg.get("max_entry_chars", DEFAULT_MAX_ENTRY_CHARS))
     search_timeout: float = float(gate_cfg.get("search_timeout", DEFAULT_SEARCH_TIMEOUT))
     get_timeout: float = float(gate_cfg.get("get_timeout", DEFAULT_GET_TIMEOUT))
+    total_timeout: float = float(gate_cfg.get("total_timeout", DEFAULT_TOTAL_TIMEOUT))
     skip_platforms: frozenset[str] = frozenset(
         gate_cfg.get("skip_platforms") or DEFAULT_SKIP_PLATFORMS
     )
@@ -502,33 +513,43 @@ def make_lore_gate_handler(
                 return {"context": cached}
 
             # Search Lore.
-            results = _run_lore_search(query, max_results, search_timeout)
+            deadline = time.monotonic() + total_timeout
+            results = _run_lore_search(query, max_results, min(search_timeout, total_timeout))
+            if results is None:
+                return None  # search did not complete — not cached, retried next turn
             if not results:
                 _cache.put(query_hash, None)
                 return None
 
             # Fetch full content for each result (search returns metadata only).
-            # Fetch in order (highest score first) and stop when we hit max_results.
+            # Fetch in order (highest score first) and stop when we hit max_results
+            # or the total wall-clock budget.
             for entry in results[:max_results]:
                 kb_id = entry.get("kb_id")
-                if kb_id:
-                    content = _run_lore_get(kb_id, get_timeout)
-                    if content:
-                        entry["_content"] = content
+                if not kb_id:
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    logger.debug(
+                        "lore_gate: total timeout (%.1fs) exhausted before kb-get", total_timeout
+                    )
+                    break
+                content = _run_lore_get(kb_id, min(get_timeout, remaining))
+                if content:
+                    entry["_content"] = content
 
             # Format and inject.
             context = _format_context(results, max_content_chars, max_entry_chars)
+            if not context:
+                return None  # no content fetched — not cached, retried next turn
             _cache.put(query_hash, context)
 
-            if context:
-                logger.info(
-                    "lore_gate: injected %d entries for query '%.60s'",
-                    len([r for r in results if r.get("_content")]),
-                    query,
-                )
-                return {"context": context}
-
-            return None
+            logger.info(
+                "lore_gate: injected %d entries for query '%.60s'",
+                len([r for r in results if r.get("_content")]),
+                query,
+            )
+            return {"context": context}
         except Exception as exc:  # never break the turn
             logger.debug("lore_gate: error (ignored): %s", exc)
             return None

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 
@@ -215,6 +215,14 @@ class TestFormatContext:
 
 
 class TestLoreGateHandler:
+    @pytest.fixture(autouse=True)
+    def _clear_query_cache(self):
+        # The LRU cache is module-level; a None stored by one test would make
+        # the next test's handler return at the cache check before its mock runs.
+        lore_gate._cache._store.clear()
+        yield
+        lore_gate._cache._store.clear()
+
     def test_disabled_returns_none(self):
         handler = lore_gate.make_lore_gate_handler({"lore_gate": {"enabled": False}})
         assert handler(user_message="anything substantive here", platform="telegram") is None
@@ -256,6 +264,95 @@ class TestLoreGateHandler:
         result = handler(user_message="some substantive question here", platform="telegram")
         # Error is swallowed — returns None, doesn't raise
         assert result is None
+        mock_search.assert_called_once()
+
+    @patch("hermes_mpm.lore_gate._run_lore_get")
+    @patch("hermes_mpm.lore_gate._run_lore_search")
+    def test_search_exception_is_not_cached_as_miss(self, mock_search, mock_get):
+        mock_search.side_effect = [
+            Exception("boom"),
+            [{"kb_id": "kb_1", "title": "Recovered", "topic": "test"}],
+        ]
+        mock_get.return_value = "recovered content"
+        handler = lore_gate.make_lore_gate_handler({})
+        query = "a substantive question whose first search raised"
+
+        assert handler(user_message=query, platform="telegram") is None
+        result = handler(user_message=query, platform="telegram")
+
+        assert mock_search.call_count == 2
+        assert result is not None
+        assert "recovered content" in result["context"]
+
+    @patch("hermes_mpm.lore_gate._run_lore_get")
+    @patch("hermes_mpm.lore_gate._run_lore_search")
+    def test_incomplete_search_is_not_cached_as_miss(self, mock_search, mock_get):
+        # None = the search did not complete (non-zero exit / timeout), which
+        # must be retried rather than remembered like a genuine empty result.
+        mock_search.side_effect = [
+            None,
+            [{"kb_id": "kb_1", "title": "Recovered", "topic": "test"}],
+        ]
+        mock_get.return_value = "recovered content"
+        handler = lore_gate.make_lore_gate_handler({})
+        query = "a substantive question whose first search timed out"
+
+        assert handler(user_message=query, platform="telegram") is None
+        result = handler(user_message=query, platform="telegram")
+
+        assert mock_search.call_count == 2
+        assert result is not None
+        assert "recovered content" in result["context"]
+
+    @patch("hermes_mpm.lore_gate._run_lore_search")
+    def test_completed_empty_search_is_cached_as_miss(self, mock_search):
+        mock_search.return_value = []
+        handler = lore_gate.make_lore_gate_handler({})
+        query = "a substantive question with no knowledge hits"
+
+        assert handler(user_message=query, platform="telegram") is None
+        assert handler(user_message=query, platform="telegram") is None
+
+        assert mock_search.call_count == 1
+
+    @patch("hermes_mpm.lore_gate._run_lore_get")
+    @patch("hermes_mpm.lore_gate._run_lore_search")
+    def test_exhausted_budget_skips_gets_and_is_not_cached(self, mock_search, mock_get):
+        mock_search.return_value = [{"kb_id": "kb_1", "title": "Too Late", "topic": "test"}]
+        handler = lore_gate.make_lore_gate_handler({"lore_gate": {"total_timeout": 0.0}})
+        query = "a substantive question with no time budget left"
+
+        assert handler(user_message=query, platform="telegram") is None
+        mock_get.assert_not_called()
+
+        # No content was fetched, so nothing may be cached — the next turn retries.
+        assert handler(user_message=query, platform="telegram") is None
+        assert mock_search.call_count == 2
+        mock_get.assert_not_called()
+
+    @patch("hermes_mpm.lore_gate._run_lore_get")
+    @patch("hermes_mpm.lore_gate._run_lore_search")
+    def test_get_timeout_is_capped_by_remaining_budget(self, mock_search, mock_get):
+        mock_search.return_value = [
+            {"kb_id": "kb_1", "title": "First", "topic": "test"},
+            {"kb_id": "kb_2", "title": "Second", "topic": "test"},
+        ]
+        mock_get.return_value = "fetched content"
+        handler = lore_gate.make_lore_gate_handler({"lore_gate": {"total_timeout": 15.0}})
+
+        # t0=100 sets the deadline at 115; the search "returns" at 114.5, so the
+        # first kb-get only gets the 0.5s that remain; the clock then passes the
+        # deadline and the second entry is never fetched.
+        clock = patch("hermes_mpm.lore_gate.time.monotonic", side_effect=[100.0, 114.5, 115.2])
+        with clock:
+            result = handler(
+                user_message="how is the lore time budget enforced here", platform="telegram"
+            )
+
+        assert mock_get.call_args_list == [call("kb_1", 0.5)]
+        assert result is not None
+        assert "First" in result["context"]
+        assert "Second" not in result["context"]
 
     @patch("hermes_mpm.lore_gate._run_lore_search")
     @patch("hermes_mpm.lore_gate._run_lore_get")

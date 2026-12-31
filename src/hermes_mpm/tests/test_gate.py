@@ -401,6 +401,90 @@ def test_cross_lab_guard_default_active_when_absent(tmp_path):
         set_active_adapter(None)
 
 
+def test_cross_lab_guard_glm_spellings_are_one_lab():
+    """z.ai / zai / z-ai / glm / zhipu are one vendor — every spelling shares a lab."""
+    from hermes_mpm.gate import derive_lab
+
+    for model_id in ("zai/glm-5.4", "z.ai/glm-5.4", "z-ai/glm-5", "glm-4.6", "zhipu/glm-4"):
+        assert derive_lab(model_id) == "z.ai", model_id
+
+
+def test_cross_lab_guard_default_blocks_glm_pair():
+    """Default guard: GLM orchestrator + GLM reviewer under different spellings fails closed."""
+    import hermes_mpm.gate.adapter as _adapter_mod
+    from hermes_mpm.gate import register_gate
+
+    class _Ctx:
+        def register_middleware(self, kind, callback):
+            pass
+
+        def register_hook(self, hook_name, callback):
+            pass
+
+    raw = {
+        "hermes_mpm": {
+            "review_gate": {"reviewer": {"model": "z-ai/glm-4.6"}},
+            "tiers": {"main": {"model": "zai/glm-5.4"}},
+        }
+    }
+    try:
+        register_gate(_Ctx(), raw_config=raw)
+        adapter = _adapter_mod._ACTIVE_ADAPTER
+        assert adapter is not None
+        assert adapter._fail_closed_override is True, (
+            "GLM reviewing GLM must fail closed when cross_lab_guard is absent"
+        )
+        assert "cross-lab" in adapter._fail_closed_reason.lower()
+    finally:
+        from hermes_mpm.gate.adapter import set_active_adapter
+
+        set_active_adapter(None)
+
+
+def test_cross_lab_guard_disabled_arms_glm_pair(caplog):
+    """cross_lab_guard=False on the GLM pair arms normally and the ACTIVE line says so."""
+    import logging
+
+    import hermes_mpm.gate.adapter as _adapter_mod
+    from hermes_mpm.gate import register_gate
+
+    class _Ctx:
+        def register_middleware(self, kind, callback):
+            pass
+
+        def register_hook(self, hook_name, callback):
+            pass
+
+    raw = {
+        "hermes_mpm": {
+            "review_gate": {"cross_lab_guard": False, "reviewer": {"model": "z-ai/glm-4.6"}},
+            "tiers": {"main": {"model": "zai/glm-5.4"}},
+        }
+    }
+    try:
+        with caplog.at_level(logging.DEBUG, logger="hermes_mpm.gate"):
+            register_gate(_Ctx(), raw_config=raw)
+
+        adapter = _adapter_mod._ACTIVE_ADAPTER
+        assert adapter is not None
+        assert adapter._fail_closed_override is False
+        assert "share lab" not in adapter._fail_closed_reason
+
+        all_messages = " ".join(caplog.messages)
+        assert "cross-lab guard DISABLED" in all_messages, (
+            f"opt-out must be logged as a warning; got: {caplog.messages}"
+        )
+        active_lines = [m for m in caplog.messages if "review gate: ACTIVE" in m]
+        assert active_lines, "must emit 'review gate: ACTIVE' line"
+        assert "cross_lab_guard=false" in active_lines[0], (
+            f"ACTIVE line must show the disabled guard; got: {active_lines[0]!r}"
+        )
+    finally:
+        from hermes_mpm.gate.adapter import set_active_adapter
+
+        set_active_adapter(None)
+
+
 def test_cross_lab_different_lab_normal(tmp_path):
     from hermes_mpm.gate import derive_lab, register_gate
 
@@ -1354,6 +1438,46 @@ def test_active_log_includes_orchestrator_lab(caplog):
     assert "orchestrator_lab=anthropic" in line, (
         f"ACTIVE line must contain 'orchestrator_lab=anthropic'; got: {line!r}"
     )
+
+
+def test_active_log_includes_cross_lab_guard_default(caplog):
+    """ACTIVE log line must report the cross_lab_guard state (default true).
+
+    Why: A same-lab reviewer is only allowed when the guard was deliberately
+    disabled; the state line is what operators grep, so it must show the knob.
+    What: The 'review gate: ACTIVE ...' line must contain 'cross_lab_guard=true'
+    when the key is absent from config.
+    Test: register_gate without cross_lab_guard; assert 'cross_lab_guard=true'.
+    """
+    import logging
+
+    from hermes_mpm.gate import register_gate
+    from hermes_mpm.gate.adapter import set_active_adapter
+
+    class _Ctx:
+        def register_middleware(self, kind, callback):
+            pass
+
+        def register_hook(self, hook_name, callback):
+            pass
+
+    raw = {
+        "hermes_mpm": {
+            "review_gate": {"reviewer": {"model": "deepseek/deepseek-v4-pro"}},
+            "tiers": {"main": {"model": "anthropic/claude-sonnet-4.6"}},
+        }
+    }
+    try:
+        with caplog.at_level(logging.DEBUG, logger="hermes_mpm.gate"):
+            register_gate(_Ctx(), raw_config=raw)
+
+        active_lines = [m for m in caplog.messages if "review gate: ACTIVE" in m]
+        assert active_lines, "must emit 'review gate: ACTIVE' line"
+        assert "cross_lab_guard=true" in active_lines[0], (
+            f"ACTIVE line must contain 'cross_lab_guard=true'; got: {active_lines[0]!r}"
+        )
+    finally:
+        set_active_adapter(None)
 
 
 # ── CHANGE 2: Outer-catch failure path logs at ERROR level ────────────────────
