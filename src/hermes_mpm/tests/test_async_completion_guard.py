@@ -14,16 +14,12 @@ Test: ``pytest src/hermes_mpm/tests/test_async_completion_guard.py``.
 from __future__ import annotations
 
 import json
-import time
-from unittest.mock import patch
 
 import pytest
 
 import hermes_mpm
 from hermes_mpm import orchestrator, profiles, stock
 from hermes_mpm.gate import adapter as gate_adapter
-from hermes_mpm.gate.verdict import Verdict
-
 
 # ── FIX 1: hint_hook async-completion guard ──────────────────────────────────
 

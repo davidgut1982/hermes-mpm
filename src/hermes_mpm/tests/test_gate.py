@@ -683,8 +683,8 @@ def test_cross_lab_same_lab_fail_closed(tmp_path):
 
 def test_cross_lab_guard_disabled_allows_same_lab(tmp_path):
     """cross_lab_guard=False: same-lab reviewer is allowed (gate armed normally)."""
-    from hermes_mpm.gate import register_gate
     import hermes_mpm.gate.adapter as _adapter_mod
+    from hermes_mpm.gate import register_gate
 
     registered = {"hooks": {}, "middleware": {}}
 
@@ -723,8 +723,8 @@ def test_cross_lab_guard_disabled_allows_same_lab(tmp_path):
 
 def test_cross_lab_guard_enabled_same_lab_fail_closed(tmp_path):
     """cross_lab_guard=True: same-lab reviewer triggers fail-closed override."""
-    from hermes_mpm.gate import register_gate
     import hermes_mpm.gate.adapter as _adapter_mod
+    from hermes_mpm.gate import register_gate
 
     registered = {"hooks": {}, "middleware": {}}
 
@@ -758,8 +758,8 @@ def test_cross_lab_guard_enabled_same_lab_fail_closed(tmp_path):
 
 def test_cross_lab_guard_default_active_when_absent(tmp_path):
     """Key absent: guard defaults to active — same-lab still fails closed."""
-    from hermes_mpm.gate import register_gate
     import hermes_mpm.gate.adapter as _adapter_mod
+    from hermes_mpm.gate import register_gate
 
     registered = {"hooks": {}, "middleware": {}}
 

@@ -28,10 +28,10 @@ from pathlib import Path
 import pytest
 
 try:
-    import run_agent
-    from agent import turn_api_call
+    import run_agent  # noqa: F401 - v1.1 marker
+    from agent import turn_api_call  # noqa: F401 - v1.1 marker
     from agent.delegation_provider import DelegationProvider  # noqa: F401 - v1.1 marker
-    from gateway import session_context
+    from gateway import session_context  # noqa: F401 - v1.1 marker
     from hermes_cli import plugins
 except ImportError as exc:
     pytest.skip(f"hermes-agent v1.1+ is not importable: {exc}", allow_module_level=True)
@@ -172,7 +172,7 @@ def _run_status_cli(capsys) -> tuple[int, str]:
 
 
 def test_default_guard_blocks_glm_reviewer_without_asking_it(
-    load_host, reviewer, tmp_path, caplog
+    load_host, reviewer, tmp_path, caplog  # noqa: F811 - pytest fixture
 ):
     """Knob absent: GLM reviewer + GLM orchestrator -> every delegate_task blocked, no review."""
     server = reviewer("ALLOW")
@@ -205,7 +205,9 @@ def test_default_guard_blocks_glm_reviewer_without_asking_it(
     )
 
 
-def test_opt_out_lets_the_glm_reviewer_review_and_allow(load_host, reviewer, tmp_path, caplog):
+def test_opt_out_lets_the_glm_reviewer_review_and_allow(
+    load_host, reviewer, tmp_path, caplog  # noqa: F811 - pytest fixture
+):
     """cross_lab_guard=false: the gate arms, asks GLM over HTTP and honours ALLOW."""
     server = reviewer("ALLOW")
     with caplog.at_level("INFO"):
@@ -240,7 +242,9 @@ def test_opt_out_lets_the_glm_reviewer_review_and_allow(load_host, reviewer, tmp
     )
 
 
-def test_opt_out_still_enforces_the_glm_reviewer_block(load_host, reviewer, tmp_path):
+def test_opt_out_still_enforces_the_glm_reviewer_block(
+    load_host, reviewer, tmp_path  # noqa: F811 - pytest fixture
+):
     """cross_lab_guard=false only waives the lab rule; the GLM reviewer's BLOCK still holds."""
     server = reviewer("BLOCK: not today")
     host = load_host(mpm=_glm_gate(tmp_path, server, cross_lab_guard=False))
@@ -262,7 +266,9 @@ def test_opt_out_still_enforces_the_glm_reviewer_block(load_host, reviewer, tmp_
     )
 
 
-def test_gate_status_cli_reports_the_knob(load_host, reviewer, tmp_path, capsys, caplog):
+def test_gate_status_cli_reports_the_knob(
+    load_host, reviewer, tmp_path, capsys, caplog  # noqa: F811 - pytest fixture
+):
     """`hermes mpm gate-status` warns on the default and reports OK once opted out."""
     server = reviewer("ALLOW")
     transcript = []
@@ -274,7 +280,9 @@ def test_gate_status_cli_reports_the_knob(load_host, reviewer, tmp_path, capsys,
         assert "WARN" in out and "SAME (would fail-closed on arm)" in out, out
         assert "cross_lab_guard:  true" in out, out
         assert "lab=z.ai" in out, out
-        transcript.append(f"$ hermes mpm gate-status   # cross_lab_guard absent\n{out}exit code: {rc}")
+        transcript.append(
+            f"$ hermes mpm gate-status   # cross_lab_guard absent\n{out}exit code: {rc}"
+        )
 
         # Flip the knob in the same home, the way an operator would, and reload.
         home = Path(os.environ["HERMES_HOME"])
@@ -289,7 +297,9 @@ def test_gate_status_cli_reports_the_knob(load_host, reviewer, tmp_path, capsys,
         assert "SAME (allowed: cross_lab_guard=false)" in out, out
         assert "OK (cross_lab_guard=false" in out, out
         assert "cross_lab_guard:  false" in out, out
-        transcript.append(f"$ hermes mpm gate-status   # cross_lab_guard: false\n{out}exit code: {rc}")
+        transcript.append(
+            f"$ hermes mpm gate-status   # cross_lab_guard: false\n{out}exit code: {rc}"
+        )
 
     active = [line for line in caplog.text.splitlines() if "review gate: ACTIVE" in line]
     assert active and "cross_lab_guard=false" in active[-1], caplog.text
@@ -297,7 +307,7 @@ def test_gate_status_cli_reports_the_knob(load_host, reviewer, tmp_path, capsys,
 
 
 def test_example_config_with_glm_reviewer_arms_once_opted_out(
-    load_host, reviewer, tmp_path, caplog
+    load_host, reviewer, tmp_path, caplog  # noqa: F811 - pytest fixture
 ):
     """config.example.yaml with a GLM reviewer and cross_lab_guard=false arms and reviews.
 

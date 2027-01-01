@@ -61,7 +61,6 @@ hermes_mpm:
 
   # Fail-closed, independent review GATE for delegate_task. Only the gated tiers
   # (blast radius) are reviewed. The reviewer may BLOCK or add constraints.
-  # Note: on v1.1 added constraints are recorded but do not reach the child.
   review_gate:
     enabled: true
     fail_closed: true

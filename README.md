@@ -85,8 +85,6 @@ delegation:
   `hermes mpm routing` remains as a dry run of the classifier.
 - Messages are no longer answered before the model is called; v1.1 has no way to
   do that from this hook. Use the slash commands.
-- Constraints added by the review gate (`TIGHTEN`) are recorded in the audit
-  log but do not reach the child.
 - Background delegation completions are not recognised by the per-turn hints
   (also true of earlier releases).
 
@@ -107,7 +105,7 @@ See `config.example.yaml` for a complete example.
 | Key | Purpose |
 |-----|---------|
 | `tiers.main.model` | The model your session runs on. The review gate needs it: with no value, **every `delegate_task` call is blocked** unless `review_gate.cross_lab_guard` is `false`; with a value from the reviewer's lab, blocked too under the same rule. |
-| `review_gate.*` | Independent reviewer for high-impact delegations. On by default. |
+| `review_gate.*` | Independent reviewer for high-impact delegations. On by default. It may BLOCK the call or TIGHTEN it: each added constraint is appended (never a rewrite) to the dispatched task's `context`, or to its `goal` when `context` is empty, so the child receives it. It never grants tools or permissions. |
 | `review_gate.cross_lab_guard` | Default `true`: a reviewer from the same vendor lab as `tiers.main.model` — or an unknown `tiers.main.model` — forces fail-closed. Set `false` to allow a same-lab reviewer (e.g. z.ai GLM reviewing GLM) — you lose reviewer independence. |
 | `lore_gate.*` | Automatic Lore grounding before each substantive turn (all platforms except `cli`/`local`) and on every subagent turn: runs `lore-axi kb-search`, then up to `max_results` (default 5) `kb-get` calls — each a network call to the Lore service, together bounded by `total_timeout` — and injects up to `max_content_chars` (2400; `max_entry_chars` 800 each) as context. On by default; `enabled: false` turns it off. `skip_platforms` (default `[cli, local]`; `[]` grounds every platform, cli/local included), `min_query_length` (12), `search_timeout` 10s, `get_timeout` 5s, `total_timeout` 15s for search + gets, `negative_ttl` 60s (how long a miss or failed search is remembered before retrying). |
 | `runs.retention_days` | Run history kept (default 30; `<=0` keeps all). |
@@ -223,7 +221,7 @@ src/hermes_mpm/
     adapter.py         hook + middleware callbacks, shared evaluate()
     tiering.py         blast-radius tiers (trivial/standard/elevated/merge_adjacent)
     verdict.py         fail-closed ALLOW/TIGHTEN/BLOCK parsing
-    tighten.py         tighten-only validation
+    tighten.py         append-only constraint application + tighten-only validation
     reviewer.py        reviewer HTTP call
     audit.py           redacting JSONL audit store
   weather_core.py      deterministic Open-Meteo core (vendored)

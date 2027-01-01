@@ -347,7 +347,9 @@ def test_tightened_subtask_carries_constraints():
     assert "- staging only, no production" in rotated["context"], (
         f"TIGHTEN constraints must reach the dispatched subtask; context={rotated['context']!r}"
     )
-    assert by_goal["list status"]["context"] == "read-only", "allowed subtask must pass through unchanged"
+    assert by_goal["list status"]["context"] == "read-only", (
+        "allowed subtask must pass through unchanged"
+    )
 
 
 def test_all_subtasks_blocked_no_dispatch(tmp_path):
