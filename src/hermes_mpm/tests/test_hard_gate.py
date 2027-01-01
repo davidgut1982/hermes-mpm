@@ -18,14 +18,11 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from hermes_mpm.hard_gate import (
-    GateResult,
     _check_no_mistakes_available,
     _check_repo_initialized,
     _parse_toon_status,
-    run_hard_gate,
 )
-from hermes_mpm.pipeline import handle_init, handle_verify_gate, _pipelines, _pipelines_lock
-
+from hermes_mpm.pipeline import _pipelines, _pipelines_lock, handle_init, handle_verify_gate
 
 # ---------------------------------------------------------------------------
 # TOON parsing tests
