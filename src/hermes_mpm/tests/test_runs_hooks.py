@@ -547,6 +547,41 @@ def test_post_tool_call_falls_back_to_call_args_when_result_lacks_goals(db):
     assert _rows(db)["c-args"]["delegation_id"] == "deleg_args1"
 
 
+def test_post_tool_call_falls_back_to_json_string_tasks_in_args(db):
+    """STOCK v1.1.1 BATCH SHAPE: ``tasks`` arrives as a JSON-array STRING (stock
+    recovers it via ``_recover_tasks_from_json_string`` and then ignores the
+    top-level ``goal``). The args fallback must see that same batch, so the row
+    is stamped instead of silently degrading to goal-text matching at completion."""
+    start = hermes_mpm._make_subagent_start_handler()
+    start(child_session_id="c-json", parent_session_id="p1", child_goal="build it")
+
+    hermes_mpm._make_post_tool_call_handler()(
+        tool_name="delegate_task",
+        result='{"status": "dispatched", "mode": "background", "delegation_id": "deleg_json1"}',
+        args={
+            "tasks": json.dumps([{"goal": "build it", "context": ""}]),
+            "goal": "wrong top-level",
+        },
+    )
+
+    assert _rows(db)["c-json"]["delegation_id"] == "deleg_json1"
+
+
+def test_post_tool_call_unparseable_string_tasks_falls_back_to_args_goal(db):
+    """A ``tasks`` string that is NOT a JSON array is not a batch (stock does not
+    recover one) -> fall through to the top-level ``goal`` as before."""
+    start = hermes_mpm._make_subagent_start_handler()
+    start(child_session_id="c-bad", parent_session_id="p1", child_goal="top goal")
+
+    hermes_mpm._make_post_tool_call_handler()(
+        tool_name="delegate_task",
+        result='{"status": "dispatched", "mode": "background", "delegation_id": "deleg_bad1"}',
+        args={"tasks": "[not json", "goal": "top goal"},
+    )
+
+    assert _rows(db)["c-bad"]["delegation_id"] == "deleg_bad1"
+
+
 def test_post_tool_call_no_goal_anywhere_stamps_nothing(db):
     """Neither result nor args names a goal -> no stamp, no error."""
     start = hermes_mpm._make_subagent_start_handler()

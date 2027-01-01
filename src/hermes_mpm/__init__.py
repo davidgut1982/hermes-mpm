@@ -24,6 +24,7 @@ from pathlib import Path
 
 from . import cli, intent, lore_gate, orchestrator, runs_db, stock
 from . import pipeline as mpm_pipeline
+from .gate.tighten import coerce_tasks
 
 logger = logging.getLogger("hermes_mpm")
 
@@ -318,8 +319,10 @@ def _dispatch_goals(data: dict, args: dict | None) -> list[str]:
     background run un-stamped (observed live 2027-01-01: 58 rows, 0 stamped).
     What: ``data["goal"]`` (non-empty str) -> [it]; ``data["goals"]`` -> the
     non-empty str items; else the original call's ``args``: each
-    ``tasks[i]["goal"]`` or ``args["goal"]``. Never raises.
-    Test: ``test_post_tool_call_stamps_v11_background_result_with_goals_list``.
+    ``tasks[i]["goal"]`` (``tasks`` as a list OR a JSON-array string, the way
+    stock v1.1.1 recovers a string batch) or ``args["goal"]``. Never raises.
+    Test: ``test_post_tool_call_stamps_v11_background_result_with_goals_list``,
+    ``test_post_tool_call_falls_back_to_json_string_tasks_in_args``.
     """
     goal = data.get("goal")
     if isinstance(goal, str) and goal.strip():
@@ -330,8 +333,8 @@ def _dispatch_goals(data: dict, args: dict | None) -> list[str]:
         if picked:
             return picked
     if isinstance(args, dict):
-        tasks = args.get("tasks")
-        if isinstance(tasks, list):
+        tasks = coerce_tasks(args.get("tasks"))
+        if tasks:
             picked = [
                 t["goal"]
                 for t in tasks
