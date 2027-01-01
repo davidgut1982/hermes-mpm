@@ -862,3 +862,44 @@ outcome: passed
 
         assert result.passed is False and result.outcome == "running"
         assert result.run_id == "01MBRUNNING01"
+
+    @patch("hermes_mpm.hard_gate._current_head", return_value="fd0b8579")
+    @patch("hermes_mpm.hard_gate._check_repo_initialized", return_value=True)
+    @patch("hermes_mpm.hard_gate._check_no_mistakes_available", return_value=(True, "v1.35"))
+    def test_client_timeout_does_not_attach_to_unenforced_pass(self, _avail, _init, _head):
+        """A passed run with a skipped required step is not trusted on the timeout path."""
+        status_outputs = iter([_run_mock(stdout=""), _run_mock(stdout=_WEAK_PASSED_STATUS)])
+
+        def fake_run(cmd, **_kw):
+            if "status" in cmd:
+                return next(status_outputs)
+            raise subprocess.TimeoutExpired(cmd, 600)
+
+        with patch("hermes_mpm.hard_gate.subprocess.run", side_effect=fake_run):
+            result = run_hard_gate(repo_path="/tmp/repo", intent="x")
+
+        assert result.passed is False and result.outcome == "error"
+        assert "timed out after 600s" in result.details
+        assert "01MBWEAKRUN01" in result.details and "passed but unenforced" in result.details
+        assert "review=skipped" in result.details
+
+    @patch("hermes_mpm.hard_gate._current_head", return_value="fd0b8579")
+    @patch("hermes_mpm.hard_gate._check_repo_initialized", return_value=True)
+    @patch("hermes_mpm.hard_gate._check_no_mistakes_available", return_value=(True, "v1.35"))
+    def test_lock_timeout_does_not_attach_to_unenforced_pass(self, _avail, _init, _head):
+        """Same rule on the lock-timeout path: the unenforced pass is reported, not trusted."""
+        lock = _repo_lock("/tmp/repo")
+        lock.acquire()
+        try:
+            with patch(
+                "hermes_mpm.hard_gate.subprocess.run",
+                return_value=_run_mock(stdout=_WEAK_PASSED_STATUS),
+            ):
+                result = run_hard_gate(repo_path="/tmp/repo", intent="x", timeout=0)
+        finally:
+            lock.release()
+
+        assert result.passed is False and result.outcome == "error"
+        assert "repo lock" in result.details
+        assert "01MBWEAKRUN01" in result.details and "passed but unenforced" in result.details
+        assert "review=skipped" in result.details

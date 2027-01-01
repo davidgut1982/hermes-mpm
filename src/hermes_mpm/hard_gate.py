@@ -264,6 +264,17 @@ def _unverified_steps(steps: dict[str, str]) -> list[str]:
     ]
 
 
+def _attachable(existing: GateResult) -> bool:
+    """Whether an existing run for this HEAD may be attached to.
+
+    A running run is awaited, not duplicated; a passed run is trusted only
+    when every required gate step completed, on the same terms as a fresh run.
+    """
+    return existing.outcome == "running" or (
+        existing.outcome == "passed" and not _unverified_steps(existing.steps)
+    )
+
+
 def _existing_run_status(repo_path: str) -> Optional[GateResult]:
     """Read `no-mistakes axi status` for the repo's current HEAD without starting a run.
 
@@ -341,7 +352,7 @@ def run_hard_gate(
     lock = _repo_lock(repo_path)
     if not lock.acquire(timeout=timeout):
         existing = _existing_run_status(repo_path)
-        if existing is not None and existing.outcome in ("running", "passed"):
+        if existing is not None and _attachable(existing):
             logger.info(
                 "hard_gate: repo lock for %s timed out but run %s is %s — attaching",
                 repo_path,
@@ -349,12 +360,20 @@ def run_hard_gate(
                 existing.outcome,
             )
             return existing
+        details = (
+            f"Could not acquire repo lock for {repo_path} within {timeout}s — "
+            f"another no-mistakes run may be in progress."
+        )
+        if existing is not None and existing.outcome == "passed":
+            details += (
+                f" Latest run {existing.run_id} for this HEAD is passed but unenforced "
+                f"({', '.join(_unverified_steps(existing.steps))})."
+            )
         return GateResult(
             passed=False,
             outcome="error",
             run_id=None,
-            details=f"Could not acquire repo lock for {repo_path} within {timeout}s — "
-            f"another no-mistakes run may be in progress.",
+            details=details,
             steps={},
         )
 
@@ -367,8 +386,7 @@ def run_hard_gate(
         #    be re-validated.
         existing = _existing_run_status(repo_path)
         if existing is not None:
-            enforced_pass = existing.outcome == "passed" and not _unverified_steps(existing.steps)
-            if existing.outcome == "running" or enforced_pass:
+            if _attachable(existing):
                 logger.info(
                     "hard_gate: attaching to existing run %s for %s — outcome=%s",
                     existing.run_id, repo_path, existing.outcome,
@@ -444,7 +462,7 @@ def run_hard_gate(
 
     except subprocess.TimeoutExpired:
         existing = _existing_run_status(repo_path)
-        if existing is not None and existing.outcome in ("running", "passed"):
+        if existing is not None and _attachable(existing):
             logger.info(
                 "hard_gate: client timed out after %ss but run %s for %s is %s — attaching",
                 timeout,
@@ -453,11 +471,17 @@ def run_hard_gate(
                 existing.outcome,
             )
             return existing
+        details = f"no-mistakes run timed out after {timeout}s in {repo_path}"
+        if existing is not None and existing.outcome == "passed":
+            details += (
+                f" Latest run {existing.run_id} for this HEAD is passed but unenforced "
+                f"({', '.join(_unverified_steps(existing.steps))})."
+            )
         return GateResult(
             passed=False,
             outcome="error",
             run_id=None,
-            details=f"no-mistakes run timed out after {timeout}s in {repo_path}",
+            details=details,
             steps={},
         )
     except Exception as exc:
