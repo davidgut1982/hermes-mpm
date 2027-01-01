@@ -1042,9 +1042,10 @@ def register(ctx) -> None:
     try:
         ctx.register_hook("subagent_start", _make_subagent_start_handler())
         ctx.register_hook("subagent_stop", _make_subagent_stop_handler())
-        # post_tool_call stamps the async delegation_id onto the run row created
-        # by subagent_start (delegation_id NULL at start), so the async-complete
-        # marker can close it by EXACT delegation_id instead of goal text.
+        # post_tool_call stamps the async delegation_id onto the run rows created
+        # by subagent_start (delegation_id NULL at start; one row per dispatched
+        # goal), so the async-complete marker can close them by EXACT
+        # delegation_id instead of goal text.
         ctx.register_hook("post_tool_call", _make_post_tool_call_handler())
         ctx.register_hook("pre_llm_call", _make_async_complete_handler())
         # post_api_request fires once per LLM response (main agent + subagents);
