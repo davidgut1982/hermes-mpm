@@ -12,6 +12,7 @@ Test: ``pytest src/hermes_mpm/tests/test_runs_hooks.py``.
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 
@@ -503,6 +504,61 @@ def test_post_tool_call_stamps_delegation_id_on_background_dispatch(db):
     r = _rows(db)["c-async"]
     assert r["status"] == "done"
     assert r["ended_at"] is not None
+
+
+def test_post_tool_call_stamps_v11_background_result_with_goals_list(db):
+    """LIVE SHAPE (stock v1.1.1, agent/subagents/batch.py): a background fan-out
+    returns `goals` — a LIST, one per task — not the v0.18 `goal`. Every task's
+    row gets the same delegation_id. Before this fix 0 of 58 live rows were stamped."""
+    start = hermes_mpm._make_subagent_start_handler()
+    start(child_session_id="c-a", parent_session_id="p1", child_goal="task one")
+    start(child_session_id="c-b", parent_session_id="p1", child_goal="task two")
+
+    result = json.dumps(
+        {
+            "status": "dispatched",
+            "mode": "background",
+            "count": 2,
+            "delegation_id": "deleg_3b88d1de",
+            "goals": ["task one", "task two"],
+            "subagent_ids": ["sa-0-x", "sa-1-y"],
+        }
+    )
+    hermes_mpm._make_post_tool_call_handler()(
+        tool_name="delegate_task", result=result, args={"tasks": [{"goal": "ignored"}]}
+    )
+
+    rows = _rows(db)
+    assert rows["c-a"]["delegation_id"] == "deleg_3b88d1de"
+    assert rows["c-b"]["delegation_id"] == "deleg_3b88d1de"
+
+
+def test_post_tool_call_falls_back_to_call_args_when_result_lacks_goals(db):
+    """Result without goal/goals (older/trimmed result): the call's own args name the tasks."""
+    start = hermes_mpm._make_subagent_start_handler()
+    start(child_session_id="c-args", parent_session_id="p1", child_goal="build it")
+
+    hermes_mpm._make_post_tool_call_handler()(
+        tool_name="delegate_task",
+        result='{"status": "dispatched", "mode": "background", "delegation_id": "deleg_args1"}',
+        args={"tasks": [{"goal": "build it", "context": ""}]},
+    )
+
+    assert _rows(db)["c-args"]["delegation_id"] == "deleg_args1"
+
+
+def test_post_tool_call_no_goal_anywhere_stamps_nothing(db):
+    """Neither result nor args names a goal -> no stamp, no error."""
+    start = hermes_mpm._make_subagent_start_handler()
+    start(child_session_id="c-none", parent_session_id="p1", child_goal="mystery")
+
+    hermes_mpm._make_post_tool_call_handler()(
+        tool_name="delegate_task",
+        result='{"status": "dispatched", "mode": "background", "delegation_id": "deleg_x"}',
+        args={},
+    )
+
+    assert _rows(db)["c-none"]["delegation_id"] is None
 
 
 def test_async_closure_by_delegation_id_survives_truncated_goal(db):
