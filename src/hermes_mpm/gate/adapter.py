@@ -21,7 +21,7 @@ from .audit import AuditStore
 from .config import ReviewGateConfig
 from .reviewer import ReviewerConfig, build_prompt, call_reviewer
 from .tiering import classify_blast_radius
-from .tighten import validate_tighten
+from .tighten import apply_constraints, validate_tighten
 from .verdict import Verdict, parse_verdict
 
 logger = logging.getLogger("hermes_mpm.gate")
@@ -198,11 +198,17 @@ class ReviewGateAdapter:
 
     @staticmethod
     def _apply_constraints(args: dict, constraints: list[str]) -> dict:
-        """Append reviewer constraints to a copy of args (never mutate in place)."""
-        tightened = dict(args)
-        existing = list(tightened.get("gate_constraints") or [])
-        tightened["gate_constraints"] = existing + list(constraints)
-        return tightened
+        """Append reviewer constraints to a copy of args (never mutate in place).
+
+        Why: B1 — stock v1.1.1 ``delegate_task`` has no ``gate_constraints``
+        parameter, so the old top-level key never reached the child. Constraints
+        now travel inside each task's ``context`` (fallback ``goal``), which is
+        what the child prompt is built from.
+        What: Delegates to :func:`hermes_mpm.gate.tighten.apply_constraints`.
+        Test: test_gate.py middleware tighten tests assert the block lands in
+        the dispatched task's context.
+        """
+        return apply_constraints(args, constraints)
 
     def _record(
         self, tool_call_id, tool_name: str, args: dict, blast: str, verdict: Verdict

@@ -307,6 +307,49 @@ def test_blockable_subtask_is_skipped(tmp_path):
     assert any("delete prod database" in b.get("goal", "") for b in out["blocked"])
 
 
+def test_tightened_subtask_carries_constraints():
+    """B1: a TIGHTEN verdict rewrites the subtask so the dispatched child receives the constraints.
+
+    Why: Before B1, `_gate_tasks` acted only on BLOCK; TIGHTEN constraints were
+    audited but the fan-out child never saw them — the gate's tighten was cosmetic.
+    What: gate returns TIGHTEN with one constraint for 'rotate the keys' and ALLOW
+    for the other; assert the dispatched payload's task carries the constraint
+    block in its context while the allowed task is untouched.
+    Test: 2 subtasks -> one dispatch of 2 tasks; the first ends with the block.
+    """
+    ctx = _RecordingCtx(result='{"results": ["ok", "ok"]}')
+    orchestrator.set_ctx(ctx)
+
+    def verdict_for(goal):
+        if "rotate" in goal:
+            return Verdict(decision="tighten", added_constraints=["staging only, no production"])
+        return Verdict(decision="allow")
+
+    with _set_gate(verdict_for):
+        out = json.loads(
+            orchestrator.handle(
+                {
+                    "goal": "ops batch",
+                    "subtasks": [
+                        {"profile": "ops", "goal": "rotate the api keys", "context": "do it now"},
+                        {"profile": "ops", "goal": "list status", "context": "read-only"},
+                    ],
+                }
+            )
+        )
+
+    assert "blocked" not in out, f"nothing should be blocked; got {out!r}"
+    assert len(ctx.calls) == 1, "one batched dispatch"
+    _, args, _ = ctx.calls[0]
+    by_goal = {t["goal"].split("\n")[0]: t for t in args["tasks"]}
+    rotated = by_goal["rotate the api keys"]
+    assert rotated["context"].startswith("do it now")
+    assert "- staging only, no production" in rotated["context"], (
+        f"TIGHTEN constraints must reach the dispatched subtask; context={rotated['context']!r}"
+    )
+    assert by_goal["list status"]["context"] == "read-only", "allowed subtask must pass through unchanged"
+
+
 def test_all_subtasks_blocked_no_dispatch(tmp_path):
     """If the gate blocks every subtask, no delegate_task dispatch happens at all.
 

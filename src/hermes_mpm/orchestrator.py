@@ -30,6 +30,7 @@ from typing import Any, Dict, List, Optional
 
 from . import profiles, stock
 from .gate import adapter as gate_adapter
+from .gate.tighten import apply_constraints
 
 logger = logging.getLogger("hermes_mpm.orchestrator")
 
@@ -310,11 +311,15 @@ def _gate_tasks(
     — the SAME verdict logic the hook uses — so a subtask the gate would block is
     blocked here too.
     What: For each task, calls evaluate("delegate_task", {single-task batch}); a
-    BLOCK verdict drops the task into ``blocked`` (with the reason), otherwise it
-    is kept. Returns (allowed, blocked). The gate degrades to allow when no gate
+    BLOCK verdict drops the task into ``blocked`` (with the reason); a TIGHTEN
+    verdict with constraints rewrites the task (append-only, via
+    ``tighten.apply_constraints``) so the reviewer's constraints travel inside
+    the dispatched task's ``context``/``goal``; otherwise the task is kept as
+    is. Returns (allowed, blocked). The gate degrades to allow when no gate
     is armed.
     Test: a task with a 'delete prod' goal under a blocking gate lands in blocked;
-    a 'list status' task lands in allowed.
+    a 'list status' task lands in allowed; a TIGHTEN verdict puts the constraint
+    text into the dispatched task (test_tightened_subtask_carries_constraints).
     """
     allowed: List[Dict[str, Any]] = []
     blocked: List[Dict[str, Any]] = []
@@ -327,6 +332,15 @@ def _gate_tasks(
             continue
         if verdict.decision == "block":
             blocked.append({"goal": task.get("goal", ""), "reason": verdict.reason})
+        elif verdict.decision == "tighten" and verdict.added_constraints:
+            # B1: constraints must reach the child. Stock delegate_task has no
+            # side-channel, so they ride in the task's own context/goal.
+            rewritten = apply_constraints({"tasks": [task]}, verdict.added_constraints)["tasks"][0]
+            allowed.append(rewritten)
+            logger.info(
+                "hermes-mpm orchestrate: gate TIGHTEN applied %d constraint(s) to subtask %r",
+                len(verdict.added_constraints), (task.get("goal") or "")[:60],
+            )
         else:
             allowed.append(task)
     return allowed, blocked

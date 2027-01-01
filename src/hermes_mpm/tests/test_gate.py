@@ -243,6 +243,133 @@ def test_tighten_finding3_same_type_still_valid():
     assert ok is True, "Finding 3 control: str->str with valid prefix must still pass"
 
 
+# ── 3b. B1 — CONSTRAINTS MUST REACH THE CHILD ────────────────────────────────
+
+
+def test_apply_constraints_appends_to_task_context():
+    """B1: each task's non-empty context receives the constraint block (append-only).
+
+    Why: Stock v1.1.1 delegate_task has no gate_constraints parameter; the child
+    prompt is built from context/goal, so constraints must live there.
+    What: Two tasks with contexts -> both contexts end with the block, base text
+    is preserved verbatim as the prefix, and the result passes validate_tighten.
+    Test: passes iff both tasks carry the block and the tightening validates.
+    """
+    base = {
+        "tasks": [
+            {"profile": "engineer", "goal": "rotate keys", "context": "staging only"},
+            {"profile": "ops", "goal": "restart api", "context": "check load first"},
+        ]
+    }
+    out = tighten_mod.apply_constraints(base, ["no production systems", "log every step"])
+    for t in out["tasks"]:
+        assert t["context"].startswith(tighten_mod.CONSTRAINT_HEADER) is False  # base first
+        assert tighten_mod.CONSTRAINT_HEADER in t["context"]
+        assert "- no production systems" in t["context"] and "- log every step" in t["context"]
+    assert out["tasks"][0]["context"].startswith("staging only")
+    assert base["tasks"][0]["context"] == "staging only", "base args must not be mutated"
+    ok, reason = tighten_mod.validate_tighten(base, out)
+    assert ok, f"append-only tightening must validate: {reason}"
+
+
+def test_apply_constraints_falls_back_to_goal_when_context_empty():
+    """B1: an empty/missing context falls back to goal (empty-base rule), both-empty sets context.
+
+    Why: validate_tighten forbids growing an empty base string, and profile-based
+    subtasks often carry an empty context — goal is the one field every child reads.
+    What: task{context:'', goal:'list files'} -> goal grows, context untouched;
+    task{goal:'x'} (no context) -> goal grows; task{} -> new context key.
+    Test: passes iff the block lands where expected and every case validates.
+    """
+    base = {
+        "tasks": [
+            {"goal": "list files", "context": ""},
+            {"goal": "read log"},
+            {},
+        ]
+    }
+    out = tighten_mod.apply_constraints(base, ["read-only"])
+    assert tighten_mod.CONSTRAINT_HEADER in out["tasks"][0]["goal"]
+    assert out["tasks"][0]["context"] == "", "empty context must stay empty (empty-base rule)"
+    assert out["tasks"][1]["goal"].startswith("read log")
+    assert tighten_mod.CONSTRAINT_HEADER in out["tasks"][1]["goal"]
+    assert "context" not in base["tasks"][2]
+    assert tighten_mod.CONSTRAINT_HEADER in out["tasks"][2]["context"]
+    ok, reason = tighten_mod.validate_tighten(base, out)
+    assert ok, f"goal-fallback tightening must validate: {reason}"
+
+
+def test_apply_constraints_single_goal_call():
+    """B1: a single-goal delegate_task call (no tasks) gets the block in its top-level context."""
+    base = {"goal": "deploy build", "context": "to the canary host"}
+    out = tighten_mod.apply_constraints(base, ["require CI green first"])
+    assert out["context"].startswith("to the canary host")
+    assert "- require CI green first" in out["context"]
+    assert "gate_constraints" not in out, "inert v0.18 side-channel key must not be emitted"
+    ok, _ = tighten_mod.validate_tighten(base, out)
+    assert ok
+
+
+def test_tighten_tasks_list_of_dicts_elementwise():
+    """B1: Rule 3 compares task dicts element-wise — grown context valid, removed key invalid.
+
+    Also covers reorder and length change.
+
+    Why: the old membership check (item not in proposed) rejected any edit inside
+    a task dict, which would have made a legitimate constraint append unprovable.
+    What: identical list -> valid; appended context -> valid; a task losing a key
+    -> invalid; tasks reordered -> invalid; shorter list -> invalid.
+    Test: passes iff each case returns the expected verdict.
+    """
+    base = {"tasks": [{"goal": "a", "context": "c"}, {"goal": "b"}]}
+    same = {"tasks": [{"goal": "a", "context": "c"}, {"goal": "b"}]}
+    ok, _ = tighten_mod.validate_tighten(base, same)
+    assert ok
+    ok, _ = tighten_mod.validate_tighten(
+        base, {"tasks": [{"goal": "a", "context": "c\n\n- x"}, {"goal": "b"}]}
+    )
+    assert ok, "a constraint appended inside a task dict is a tightening"
+    ok, reason = tighten_mod.validate_tighten(base, {"tasks": [{"goal": "a"}, {"goal": "b"}]})
+    assert not ok and "context" in reason, "a task losing a key must be rejected"
+    reordered = {"tasks": [{"goal": "b"}, {"goal": "a", "context": "c"}]}
+    ok, reason = tighten_mod.validate_tighten(base, reordered)
+    assert not ok, "reordered tasks must be rejected (order is part of the request)"
+    ok, reason = tighten_mod.validate_tighten(base, {"tasks": [{"goal": "a", "context": "c"}]})
+    assert not ok and "length" in reason
+    # A grant key smuggled into a task dict is still refused.
+    ok, reason = tighten_mod.validate_tighten(
+        base, {"tasks": [{"goal": "a", "context": "c", "tools": ["terminal"]}, {"goal": "b"}]}
+    )
+    assert not ok and "grant" in reason
+
+
+def test_middleware_tighten_puts_constraint_in_dispatched_task(tmp_path):
+    """B1 (engine seam): a TIGHTEN verdict rewrites args so the dispatched task carries the block.
+
+    Why: the engine honours the tool_request middleware payload (args rewrite);
+    the rewritten args must be the ones the child reads and must pass the
+    append-only proof, otherwise middleware_callback drops the tighten.
+    What: mock reviewer TIGHTEN; call middleware_callback with one elevated task;
+    assert the returned args' task context ends with the block and validates.
+    Test: passes iff {'args': ...} is returned with the constraint in the task.
+    """
+    adapter = _make_adapter(tmp_path)
+    args = {"tasks": [{"profile": "engineer", "goal": "rotate the auth keys",
+                       "context": "staging"}]}
+    with patch(
+        "hermes_mpm.gate.adapter.call_reviewer", return_value="TIGHTEN: limit scope to staging only"
+    ):
+        result = adapter.middleware_callback("delegate_task", args, tool_call_id="mw-tighten")
+    assert isinstance(result, dict) and "args" in result, (
+        f"tighten must rewrite args; got {result!r}"
+    )
+    ctx = result["args"]["tasks"][0]["context"]
+    assert ctx.startswith("staging") and "- limit scope to staging only" in ctx
+    assert "gate_constraints" not in result["args"]
+    ok, reason = tighten_mod.validate_tighten(args, result["args"])
+    assert ok, reason
+
+
 # ── 4. CROSS-LAB GUARD ──────────────────────────────────────────────────────
 
 

@@ -17,6 +17,117 @@ _GRANT_KEYS = ("tools", "grant_tools", "permissions", "allowed_tools", "grants")
 # Keys whose values must not be shortened (the request's substance).
 _SUBSTANCE_KEYS = ("goal", "task", "tasks", "description", "prompt")
 
+# Header that marks reviewer constraints inside a task's context/goal. The child
+# reads it; nothing else parses it.
+CONSTRAINT_HEADER = "[review gate — mandatory constraints]"
+
+
+def format_constraints(constraints) -> str:
+    """Render reviewer constraints as the block appended to a task.
+
+    Why: One renderer for both seams (middleware + orchestrator) so the child
+    always sees the same shape.
+    What: Returns a multi-line block starting with CONSTRAINT_HEADER.
+    Test: two constraints -> header line + two "- " lines.
+    """
+    lines = [CONSTRAINT_HEADER] + [f"- {c}" for c in constraints]
+    return "\n".join(lines)
+
+
+def _append_to_fields(target: dict, constraints) -> bool:
+    """Append the constraint block to a task-like dict, append-only.
+
+    Why: `context` is the natural home, but `validate_tighten` forbids growing
+    an EMPTY base string (empty-base bypass rule), and profile-based subtasks
+    often carry an empty/missing context — so fall back to `goal`, which every
+    child always reads; only if both are empty do we set a new `context`.
+    What: Mutates `target` in place (caller passes a copy). Returns True.
+    Test: non-empty context -> context grows; empty context + non-empty goal ->
+    goal grows; both empty -> new context key.
+    """
+    block = format_constraints(constraints)
+    ctx = target.get("context")
+    if isinstance(ctx, str) and ctx.strip():
+        target["context"] = f"{ctx}\n\n{block}"
+        return True
+    goal = target.get("goal")
+    if isinstance(goal, str) and goal.strip():
+        target["goal"] = f"{goal}\n\n{block}"
+        return True
+    target["context"] = block
+    return True
+
+
+def apply_constraints(base_args: dict, constraints) -> dict:
+    """Return a copy of delegate_task args with reviewer constraints appended.
+
+    Why: B1 — stock v1.1.1 `delegate_task` has no `gate_constraints` parameter,
+    so constraints must travel in the only fields the child prompt is built
+    from: each task's `context` (fallback `goal`), or the top-level
+    `context`/`goal` for a single-goal call.
+    What: Never mutates `base_args`. Output always passes `validate_tighten`.
+    Test: tasks=[...] -> every task carries the block; single goal -> top-level
+    context grows; result validates as an append-only tightening.
+    """
+    base_args = base_args or {}
+    constraints = list(constraints or [])
+    tightened = dict(base_args)
+    tasks = tightened.get("tasks")
+    if isinstance(tasks, list):
+        tightened["tasks"] = [dict(t) if isinstance(t, dict) else t for t in tasks]
+        for t in tightened["tasks"]:
+            if isinstance(t, dict):
+                _append_to_fields(t, constraints)
+        return tightened
+    _append_to_fields(tightened, constraints)
+    return tightened
+
+
+def _is_elementwise_tightening(base_list: list, proposed_list: list) -> tuple[bool, str]:
+    """For lists of dicts (e.g. ``tasks``), prove element-wise tightening.
+
+    Why: Rule 3's membership check (`item not in proposed`) would reject ANY
+    edit inside a task dict — including the legitimate constraint append —
+    so dict items are compared pairwise with the same append-only rules.
+    What: Same length, same order, each proposed dict keeps every base key with
+    the same type and append-only strings/lists; scalar items use membership.
+    Test: task with grown context -> valid; task with a removed key -> invalid;
+    shorter list -> invalid.
+    """
+    if len(base_list) != len(proposed_list):
+        return False, "list changed length"
+    for b, p in zip(base_list, proposed_list, strict=True):
+        if isinstance(b, dict) and isinstance(p, dict):
+            ok, reason = _is_dict_tightening(b, p)
+            if not ok:
+                return False, f"list item: {reason}"
+        elif b not in proposed_list:
+            return False, f"list dropped item {b!r}"
+    return True, ""
+
+
+def _is_dict_tightening(base: dict, proposed: dict) -> tuple[bool, str]:
+    """Apply rules 1-5 of validate_tighten to a nested dict (see validate_tighten)."""
+    for gk in _GRANT_KEYS:
+        if gk in proposed and gk not in base:
+            return False, f"adds privilege-granting key '{gk}'"
+    for key, base_val in base.items():
+        if key not in proposed:
+            return False, f"removed key '{key}'"
+        prop_val = proposed[key]
+        if type(base_val) is not type(prop_val):
+            return False, f"key '{key}' type changed"
+        if isinstance(base_val, str) and isinstance(prop_val, str):
+            if base_val == "" and prop_val != "":
+                return False, f"key '{key}' base value is empty; proposed must also be empty"
+            if not prop_val.startswith(base_val):
+                return False, f"key '{key}' string does not start with the base value"
+        if isinstance(base_val, list) and isinstance(prop_val, list):
+            ok, reason = _is_elementwise_tightening(base_val, prop_val)
+            if not ok:
+                return False, f"key '{key}': {reason}"
+    return True, ""
+
 
 def validate_tighten(base_args: dict, proposed_args: dict) -> tuple[bool, str]:
     """Prove ``proposed_args`` is an append-only tightening of ``base_args``.
@@ -67,7 +178,14 @@ def validate_tighten(base_args: dict, proposed_args: dict) -> tuple[bool, str]:
                 )
 
         # Rule 3: list values must be a superset (no removals from lists).
+        # Lists of dicts (e.g. ``tasks``) are compared element-wise: a constraint
+        # appended inside a task dict is a tightening, not a dropped item.
         if isinstance(base_val, list) and isinstance(prop_val, list):
+            if any(isinstance(i, dict) for i in base_val):
+                ok, reason = _is_elementwise_tightening(base_val, prop_val)
+                if not ok:
+                    return False, f"key '{key}': {reason}"
+                continue
             for item in base_val:
                 if item not in prop_val:
                     return False, f"key '{key}' list dropped item {item!r}"
