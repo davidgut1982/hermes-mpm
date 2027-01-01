@@ -21,8 +21,14 @@ from hermes_mpm.hard_gate import (
     _check_no_mistakes_available,
     _check_repo_initialized,
     _parse_toon_status,
+    run_hard_gate,
 )
-from hermes_mpm.pipeline import _pipelines, _pipelines_lock, handle_init, handle_verify_gate
+from hermes_mpm.pipeline import (
+    _pipelines,
+    _pipelines_lock,
+    handle_init,
+    handle_verify_gate,
+)
 
 # ---------------------------------------------------------------------------
 # TOON parsing tests
@@ -76,13 +82,52 @@ error: "step review failed: agent review: parse error\""""
         assert result.outcome == "error"
 
     def test_parse_running_status(self):
+        """status: running with no passing outcome is a distinct non-terminal state (B6)."""
         toon = """run:
   id: "01KXA2M3TQ7JGFNKB18Z9T2VZ6"
+  head: fe1e3b23
   status: running
+  steps[9]{step,status,findings,duration_ms}:
+    review,running,0,0
 outcome: pending"""
         result = _parse_toon_status(toon)
         assert result.passed is False
-        assert result.outcome == "error"  # unknown outcome maps to error
+        assert result.outcome == "running"
+        assert result.run_id == "01KXA2M3TQ7JGFNKB18Z9T2VZ6"
+        assert "re-verify later" in result.details and "review" in result.details
+
+    def test_parse_checks_passed_while_ci_monitor_running_passes(self):
+        """B6a: outcome=checks-passed + status=running (CI monitor still watching) is a PASS."""
+        toon = """run:
+  id: "01MB7A5KGW12HJRQNA91J618EV"
+  branch: feat/x
+  status: running
+  head: aa04ad15
+  findings: none
+  steps[9]{step,status,findings,duration_ms}:
+    intent,completed,0,5
+    review,completed,1,2215955
+    test,completed,2,1211973
+    lint,completed,0,428060
+    push,completed,0,2216
+    pr,completed,0,42758
+    ci,running,0,0
+outcome: checks-passed"""
+        result = _parse_toon_status(toon)
+        assert result.passed is True
+        assert result.outcome == "passed"
+        assert result.run_id == "01MB7A5KGW12HJRQNA91J618EV"
+        assert "checks-passed" in result.details and "status=running" in result.details
+
+    def test_parse_completed_passed_still_passes(self):
+        """Control: the classic completed+passed shape is unaffected by the outcome-first rule."""
+        toon = 'run:\n  id: "r1"\n  status: completed\n  head: abc\ngoal: x\noutcome: passed'
+        assert _parse_toon_status(toon).passed is True
+
+    def test_parse_failed_outcome_never_passes_even_if_status_running(self):
+        """A failed outcome dominates; status cannot rescue it."""
+        toon = 'run:\n  id: "r2"\n  status: running\noutcome: failed'
+        assert _parse_toon_status(toon).outcome == "failed"
 
 
 # ---------------------------------------------------------------------------
@@ -330,3 +375,139 @@ class TestHardGateEnforcement:
 
         # Falls back to self-reported evidence
         assert result["passed"] is True
+
+
+# ---------------------------------------------------------------------------
+# run_hard_gate — attach to an existing run for this HEAD (B6)
+# ---------------------------------------------------------------------------
+
+
+def _run_mock(stdout="", stderr="", returncode=0):
+    return MagicMock(stdout=stdout, stderr=stderr, returncode=returncode)
+
+
+_PASSED_STATUS = """run:
+  id: "01MB7A5KGW12HJRQNA91J618EV"
+  branch: feat/x
+  status: completed
+  head: fd0b8579
+  findings: none
+  steps[9]{step,status,findings,duration_ms}:
+    intent,completed,0,5
+    review,completed,0,1
+    test,completed,0,1
+    document,completed,0,1
+    lint,completed,0,1
+    push,completed,0,1
+    pr,completed,0,1
+    ci,completed,0,1
+outcome: passed
+"""
+
+_RUNNING_STATUS = """run:
+  id: "01MBRUNNING01"
+  branch: feat/x
+  status: running
+  head: fd0b8579abcd
+  steps[9]{step,status,findings,duration_ms}:
+    review,running,0,0
+outcome: pending
+"""
+
+_RUN_STARTED_PASSED = """run:
+  id: "01MBNEWRUN001"
+  status: completed
+  head: fd0b8579
+outcome: passed
+"""
+
+
+class TestRunHardGateAttach:
+    """B6b: never start a new run when the current HEAD already has one."""
+
+    @patch("hermes_mpm.hard_gate._current_head", return_value="fd0b8579")
+    @patch("hermes_mpm.hard_gate._check_repo_initialized", return_value=True)
+    @patch("hermes_mpm.hard_gate._check_no_mistakes_available", return_value=(True, "v1.35"))
+    def test_attaches_to_passed_run_for_same_head(self, _avail, _init, _head):
+        """A passed run for this HEAD is returned as-is; `axi run` is never invoked."""
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **_kw):
+            calls.append(cmd)
+            return _run_mock(stdout=_PASSED_STATUS)
+
+        with patch("hermes_mpm.hard_gate.subprocess.run", side_effect=fake_run):
+            result = run_hard_gate(repo_path="/tmp/repo", intent="x")
+
+        assert result.passed is True and result.outcome == "passed"
+        assert result.run_id == "01MB7A5KGW12HJRQNA91J618EV"
+        assert not any("run" in c and "status" not in c for c in calls), (
+            f"must not start a new run; calls={calls}"
+        )
+
+    @patch("hermes_mpm.hard_gate._current_head", return_value="fd0b8579")
+    @patch("hermes_mpm.hard_gate._check_repo_initialized", return_value=True)
+    @patch("hermes_mpm.hard_gate._check_no_mistakes_available", return_value=(True, "v1.35"))
+    def test_reports_running_run_instead_of_duplicating(self, _avail, _init, _head):
+        """A run in progress for this HEAD -> outcome 'running', no second run started."""
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **_kw):
+            calls.append(cmd)
+            return _run_mock(stdout=_RUNNING_STATUS)
+
+        with patch("hermes_mpm.hard_gate.subprocess.run", side_effect=fake_run):
+            result = run_hard_gate(repo_path="/tmp/repo", intent="x")
+
+        assert result.passed is False and result.outcome == "running"
+        assert result.run_id == "01MBRUNNING01"
+        assert len(calls) == 1 and "status" in calls[0], "only axi status must be called"
+
+    @patch("hermes_mpm.hard_gate._current_head", return_value="1111aaaa")
+    @patch("hermes_mpm.hard_gate._check_repo_initialized", return_value=True)
+    @patch("hermes_mpm.hard_gate._check_no_mistakes_available", return_value=(True, "v1.35"))
+    def test_starts_new_run_when_head_differs(self, _avail, _init, _head):
+        """Existing run is for another commit -> start a fresh run and parse it."""
+        outputs = iter([_run_mock(stdout=_PASSED_STATUS), _run_mock(stdout=_RUN_STARTED_PASSED)])
+        cmds: list[list[str]] = []
+
+        def fake_run(cmd, **_kw):
+            cmds.append(cmd)
+            return next(outputs)
+
+        with patch("hermes_mpm.hard_gate.subprocess.run", side_effect=fake_run):
+            result = run_hard_gate(repo_path="/tmp/repo", intent="x", skip_steps=["push"])
+
+        assert result.passed is True and result.run_id == "01MBNEWRUN001"
+        assert len(cmds) == 2 and "status" in cmds[0] and "run" in cmds[1]
+        assert "--skip" in cmds[1] and "push" in cmds[1]
+
+    @patch("hermes_mpm.hard_gate._current_head", return_value="fd0b8579")
+    @patch("hermes_mpm.hard_gate._check_repo_initialized", return_value=True)
+    @patch("hermes_mpm.hard_gate._check_no_mistakes_available", return_value=(True, "v1.35"))
+    def test_start_failure_surfaces_real_error_not_update_notice(self, _avail, _init, _head):
+        """B6c: the real reason is kept; the update notice and ANSI codes are stripped."""
+        notice = (
+            "\x1b[33mA new version of no-mistakes is available: v1.35 -> v1.106.1\n"
+            'Run "no-mistakes update" to update\x1b[0m\n'
+        )
+        outputs = iter(
+            [
+                _run_mock(stdout=""),  # axi status: no run
+                _run_mock(
+                    stdout="",
+                    stderr=notice + "Error: refusing to run on the default branch 'main'\n",
+                    returncode=1,
+                ),
+            ]
+        )
+
+        def fake_run(cmd, **_kw):
+            return next(outputs)
+
+        with patch("hermes_mpm.hard_gate.subprocess.run", side_effect=fake_run):
+            result = run_hard_gate(repo_path="/tmp/repo", intent="x")
+
+        assert result.passed is False and result.outcome == "error"
+        assert "default branch" in result.details
+        assert "new version" not in result.details and "\x1b" not in result.details

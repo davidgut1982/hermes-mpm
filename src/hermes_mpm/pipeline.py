@@ -247,7 +247,9 @@ RECOVER_SCHEMA: Dict[str, Any] = {
                 "type": "string",
                 "enum": ["retry", "skip", "escalate"],
                 "description": (
-                    "retry = re-run the current phase, skip = skip this phase and proceed, "
+                    "retry = re-run the current phase, skip = skip this phase and proceed "
+                    "(REFUSED at the qa phase for CODE-layer changes unless the no-mistakes "
+                    "hard gate passes for the current HEAD — then the phase is marked done), "
                     "escalate = surface to user."
                 ),
             },
@@ -600,9 +602,43 @@ def handle_status(args: Dict[str, Any], **_ctx: Any) -> str:
 
 
 def handle_recover(args: Dict[str, Any], **_ctx: Any) -> str:
-    """Handle a pipeline failure."""
+    """Handle a pipeline failure.
+
+    B2: ``strategy="skip"`` must never bypass the no-mistakes hard gate. For a
+    CODE-layer change at the ``qa`` phase, skip is only honoured when the gate
+    actually passes for the current HEAD (then the phase is marked *done*, not
+    skipped); otherwise the call is refused and the caller must retry or
+    escalate. Skipping earlier phases remains allowed (they are guidance).
+    """
     task_id = args["task_id"]
     strategy = args["strategy"]
+
+    # The hard gate shells out to no-mistakes (slow, external) — do it outside
+    # the in-memory lock so a concurrent status call is not blocked behind it.
+    gate_result = None
+    if strategy == "skip":
+        with _pipelines_lock:
+            pipeline = _pipelines.get(task_id)
+            current = pipeline["current_phase"] if pipeline else None
+            layer = pipeline.get("change_layer", "") if pipeline else ""
+        if pipeline and current == "qa" and layer == "code":
+            gate_result = _enforce_hard_gate(pipeline, task_id)
+            if gate_result is not None and not gate_result["passed"]:
+                return json.dumps(
+                    {
+                        "success": False,
+                        "task_id": task_id,
+                        "strategy": strategy,
+                        "phase": current,
+                        "error": (
+                            f"Cannot skip '{current}' for a CODE-layer change: the no-mistakes "
+                            f"hard gate has not passed. Use strategy='retry' (fix, then "
+                            f"re-verify) or 'escalate'."
+                        ),
+                        "hard_gate": gate_result,
+                        "bypassed": False,
+                    }
+                )
 
     with _pipelines_lock:
         pipeline = _pipelines.get(task_id)
@@ -616,12 +652,27 @@ def handle_recover(args: Dict[str, Any], **_ctx: Any) -> str:
             pipeline["phases"][current]["evidence"] = []
             msg = f"Retrying phase '{current}'"
         elif strategy == "skip":
-            pipeline["phases"][current]["status"] = "skipped"
+            if gate_result is not None and gate_result["passed"]:
+                # Gate passed for this HEAD: qa is DONE (verified), not skipped.
+                pipeline["phases"][current]["status"] = "done"
+                pipeline["phases"][current]["evidence"].append(
+                    {
+                        "type": "test-suite",
+                        "key": "no-mistakes-hard-gate",
+                        "value": gate_result["details"],
+                        "status": "pass",
+                        "timestamp": time.time(),
+                        "hard_gate": True,
+                    }
+                )
+                msg = f"Hard gate passed for '{current}' — phase marked done (not skipped)"
+            else:
+                pipeline["phases"][current]["status"] = "skipped"
+                msg = f"Skipped phase '{current}'"
             next_p = _next_phase(current)
             if next_p:
                 pipeline["current_phase"] = next_p
                 pipeline["phases"][next_p]["status"] = "active"
-            msg = f"Skipped phase '{current}'"
         else:  # escalate
             pipeline["status"] = "blocked"
             msg = f"Escalated — pipeline blocked at '{current}'"
@@ -635,5 +686,6 @@ def handle_recover(args: Dict[str, Any], **_ctx: Any) -> str:
             "strategy": strategy,
             "phase": current,
             "message": msg,
+            **({"hard_gate": gate_result} if gate_result is not None else {}),
         }
     )

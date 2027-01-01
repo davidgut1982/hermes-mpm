@@ -18,6 +18,7 @@ This fallback does NOT apply to CB#8-governed changes (those HALT).
 from __future__ import annotations
 
 import logging
+import re
 import shutil
 import subprocess
 import threading
@@ -34,6 +35,17 @@ _repo_locks_guard = threading.Lock()
 # Pin the no-mistakes version we've tested against. A mismatch warns but
 # does not block — the CLI surface is stable across patch releases.
 _PINNED_VERSION_PREFIX = "v1.35"
+
+# Gate outcomes that mean "the gate decided: pass". `checks-passed` is emitted
+# while the CI monitor step is still watching the PR (status: running) — the
+# decision is already final, only the post-merge monitoring is not.
+PASSING_OUTCOMES = ("passed", "checks-passed")
+
+# Lines that carry no signal and must never mask a real error (B6).
+_NOISE_LINE = re.compile(
+    r"new version of no-mistakes is available|no-mistakes update|^\s*$"
+)
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def _repo_lock(repo_path: str) -> threading.Lock:
@@ -113,15 +125,24 @@ def _parse_toon_status(output: str) -> GateResult:
 
     The TOON format uses key:value pairs. The critical fields are:
       status: completed | failed | running
-      outcome: passed | failed
+      outcome: passed | checks-passed | failed
       id: <run_id>
+      head: <commit>
       steps[9]{step,status,findings,duration_ms}:
         intent,completed,0,3
         rebase,completed,0,69
         ...
+
+    Decision rule (B6): the OUTCOME decides. `passed` / `checks-passed` pass
+    regardless of `status` — `checks-passed` + `status: running` only means
+    the CI monitor is still watching the PR after the gate already decided.
+    `status: running` with no outcome is reported as outcome="running" (a
+    distinct non-terminal state) so the caller can wait instead of starting a
+    duplicate run.
     """
     lines = output.strip().split("\n")
     run_id: Optional[str] = None
+    head: Optional[str] = None
     status = "unknown"
     outcome = "unknown"
     steps: dict[str, str] = {}
@@ -149,40 +170,115 @@ def _parse_toon_status(output: str) -> GateResult:
 
         if stripped.startswith("id:"):
             run_id = stripped.split(":", 1)[1].strip().strip('"')
+        elif stripped.startswith("head:"):
+            head = stripped.split(":", 1)[1].strip().strip('"')
         elif stripped.startswith("status:"):
             status = stripped.split(":", 1)[1].strip().strip('"')
         elif stripped.startswith("outcome:"):
             outcome = stripped.split(":", 1)[1].strip().strip('"')
 
-    passed = outcome == "passed" and status == "completed"
+    steps_txt = ", ".join(f"{k}={v}" for k, v in steps.items())
     failed = outcome == "failed" or status == "failed"
-
-    if passed:
+    if outcome in PASSING_OUTCOMES and not failed:
         return GateResult(
             passed=True,
             outcome="passed",
             run_id=run_id,
-            details=f"no-mistakes run {run_id} completed with outcome: passed. "
-            f"Steps: {', '.join(f'{k}={v}' for k, v in steps.items())}",
+            details=f"no-mistakes run {run_id} {outcome} (status={status}, head={head}). "
+            f"Steps: {steps_txt}",
             steps=steps,
         )
-    elif failed:
+    if failed:
         return GateResult(
             passed=False,
             outcome="failed",
             run_id=run_id,
-            details=f"no-mistakes run {run_id} FAILED. "
-            f"Steps: {', '.join(f'{k}={v}' for k, v in steps.items())}",
+            details=f"no-mistakes run {run_id} FAILED. Steps: {steps_txt}",
             steps=steps,
         )
-    else:
+    if status == "running":
+        active = next((k for k, v in steps.items() if v in ("running", "fixing")), None)
         return GateResult(
             passed=False,
-            outcome="error",
+            outcome="running",
             run_id=run_id,
-            details=f"no-mistakes returned unexpected status={status} outcome={outcome}",
+            details=f"no-mistakes run {run_id} still running (head={head}"
+            f"{f', active step: {active}' if active else ''}) — re-verify later, "
+            f"do not start another run",
             steps=steps,
         )
+    return GateResult(
+        passed=False,
+        outcome="error",
+        run_id=run_id,
+        details=f"no-mistakes returned unexpected status={status} outcome={outcome}",
+        steps=steps,
+    )
+
+
+def _strip_noise(text: str) -> str:
+    """Drop ANSI codes and the update notice so a real error is never masked (B6)."""
+    text = _ANSI.sub("", text or "")
+    kept = [ln for ln in text.splitlines() if not _NOISE_LINE.search(ln)]
+    return "\n".join(kept).strip()
+
+
+def _current_head(repo_path: str) -> Optional[str]:
+    """Short HEAD of the repo, or None (detached/unknown)."""
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--short=8", "HEAD"],
+            capture_output=True,
+            text=True,
+            cwd=repo_path,
+            timeout=5,
+        )
+        return result.stdout.strip() if result.returncode == 0 else None
+    except Exception:
+        return None
+
+
+def _heads_match(a: Optional[str], b: Optional[str]) -> bool:
+    """True when both are known and one is a prefix of the other (short vs long sha)."""
+    if not a or not b:
+        return False
+    return a.startswith(b) or b.startswith(a)
+
+
+def _existing_run_status(repo_path: str) -> Optional[GateResult]:
+    """Read `no-mistakes axi status` for the repo's current HEAD without starting a run.
+
+    Why (B6): a gate that already passed for this HEAD must be accepted as-is;
+    a run in progress for this HEAD must be awaited, not duplicated.
+    What: Returns a GateResult for the existing run when its head matches the
+    repo's HEAD (outcome passed/failed/running), else None.
+    Test: mocked `axi status` output with a matching/non-matching head.
+    """
+    try:
+        result = subprocess.run(
+            ["no-mistakes", "axi", "status"],
+            capture_output=True,
+            text=True,
+            cwd=repo_path,
+            timeout=30,
+        )
+    except Exception:
+        return None
+    combined = _strip_noise(result.stdout) + "\n" + _strip_noise(result.stderr)
+    if "run:" not in combined or "status:" not in combined:
+        return None
+    parsed = _parse_toon_status(combined)
+    if parsed.outcome == "error" and not parsed.run_id:
+        return None
+    # Need the head the existing run refers to
+    head_line = next(
+        (ln.strip().split(":", 1)[1].strip().strip('"') for ln in combined.splitlines()
+         if ln.strip().startswith("head:")),
+        None,
+    )
+    if not _heads_match(head_line, _current_head(repo_path)):
+        return None
+    return parsed
 
 
 def run_hard_gate(
@@ -241,7 +337,18 @@ def run_hard_gate(
         )
 
     try:
-        # 4. Run no-mistakes axi run
+        # 4. Attach to an existing run for this HEAD before starting a new one (B6).
+        #    A passed run is returned as-is; a running one is reported as "running"
+        #    so the caller re-verifies instead of spawning a duplicate review.
+        existing = _existing_run_status(repo_path)
+        if existing is not None:
+            logger.info(
+                "hard_gate: attaching to existing run %s for %s — outcome=%s",
+                existing.run_id, repo_path, existing.outcome,
+            )
+            return existing
+
+        # 5. Run no-mistakes axi run
         cmd = [
             "no-mistakes",
             "axi",
@@ -263,19 +370,24 @@ def run_hard_gate(
             timeout=timeout,
         )
 
-        # 5. Parse output — combine stdout and stderr since TOON goes to stdout
-        # but error details may go to stderr
-        combined = result.stdout
-        if result.returncode != 0 and not combined.strip():
-            combined = result.stderr
+        # 6. Parse output — TOON goes to stdout; keep stderr too, with the
+        #    update notice and ANSI codes stripped so a real start failure is
+        #    never masked by "A new version is available" (B6).
+        combined = _strip_noise(result.stdout)
+        if result.returncode != 0 and not combined:
+            combined = _strip_noise(result.stderr)
+        if not combined:
+            combined = _strip_noise(result.stderr) or "(no output)"
 
         gate_result = _parse_toon_status(combined)
 
         # If the run failed to start (parse returned error with no run_id),
-        # check if it's a transient error
+        # surface the real reason from both streams.
         if gate_result.outcome == "error" and not gate_result.run_id:
-            error_detail = result.stderr.strip() or result.stdout.strip()
-            gate_result.details = f"no-mistakes run failed to start: {error_detail[:500]}"
+            error_detail = "\n".join(
+                part for part in (_strip_noise(result.stdout), _strip_noise(result.stderr)) if part
+            )
+            gate_result.details = f"no-mistakes run failed to start: {error_detail[:800]}"
 
         logger.info(
             "hard_gate: result for %s — passed=%s outcome=%s run_id=%s",
