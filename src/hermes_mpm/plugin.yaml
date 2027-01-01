@@ -29,6 +29,8 @@ provides_commands:
   - svcstatus
 provides_hooks:
   - pre_llm_call
+  # No-op on a core that does not dispatch pre_child_build (register_hook just stores it).
+  - pre_child_build
   - post_api_request
   - post_tool_call
   - pre_tool_call

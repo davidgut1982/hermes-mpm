@@ -239,6 +239,7 @@ src/hermes_mpm/
                        / test_turn_batches / test_parallelism_cli
                        / test_dashboard_plugin_api / test_leaf_batch_hint
                        / test_axi_cheatsheet / test_contract_stock
+                       / test_contract_gate_cross_lab / test_contract_gate_tighten
 tests/
   test_lore_gate.py    parsers, subprocess wrappers and the grounding handler
   test_weather_core.py

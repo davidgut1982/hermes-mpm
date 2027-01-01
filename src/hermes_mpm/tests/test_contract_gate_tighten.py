@@ -27,11 +27,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 try:
-    import run_agent
-    from agent import turn_api_call
+    import run_agent  # noqa: F401 - v1.1 marker
+    from agent import turn_api_call  # noqa: F401 - v1.1 marker
     from agent.delegation_provider import DelegationProvider  # noqa: F401 - v1.1 marker
-    from gateway import session_context
-    from hermes_cli import plugins
+    from gateway import session_context  # noqa: F401 - v1.1 marker
+    from hermes_cli import plugins  # noqa: F401 - v1.1 marker
 except ImportError as exc:
     pytest.skip(f"hermes-agent v1.1+ is not importable: {exc}", allow_module_level=True)
 
@@ -105,7 +105,9 @@ class _ScriptedReviewer:
         goals = []
         for request in self.requests:
             args = json.loads(request["prompt"].split("delegate_task call:\n", 1)[1])
-            tasks = args.get("tasks") or [{"goal": args.get("goal"), "context": args.get("context")}]
+            tasks = args.get("tasks") or [
+                {"goal": args.get("goal"), "context": args.get("context")}
+            ]
             goals.append(json.dumps(tasks[0].get("goal")))
         return goals
 
@@ -136,7 +138,9 @@ def scripted_reviewer(monkeypatch):
 def _child(host, needle: str):
     """The child whose prompt mentions ``needle`` (children start in parallel, so not by index)."""
     matches = [c for c in host.children if needle in _text(c.messages)]
-    assert len(matches) == 1, f"expected exactly one child asked about {needle!r}, got {len(matches)}"
+    assert len(matches) == 1, (
+        f"expected exactly one child asked about {needle!r}, got {len(matches)}"
+    )
     return matches[0]
 
 
@@ -145,7 +149,9 @@ def _child_user_text(child) -> str:
     return "\n".join(str(m.get("content")) for m in child.messages if m.get("role") != "system")
 
 
-def _transcript(title: str, call: str, result: dict, server: _ScriptedReviewer, host, tmp_path, caplog) -> str:
+def _transcript(
+    title: str, call: str, result: dict, server: _ScriptedReviewer, host, tmp_path, caplog
+) -> str:
     children = []
     for child in host.children:
         text = _child_user_text(child)
@@ -161,9 +167,10 @@ def _transcript(title: str, call: str, result: dict, server: _ScriptedReviewer, 
 
 
 def test_engine_seam_tighten_reaches_each_dispatched_child(
-    load_host, scripted_reviewer, tmp_path, caplog
+    load_host, scripted_reviewer, tmp_path, caplog  # noqa: F811 - pytest fixture
 ):
-    """delegate_task(tasks=[...]): a per-task TIGHTEN lands in that child's prompt, not its sibling's."""
+    """delegate_task(tasks=[...]): a per-task TIGHTEN lands in that child's prompt,
+    not its sibling's."""
     server = scripted_reviewer(SCRIPT)
     with caplog.at_level("INFO"):
         host = load_host(mpm=_glm_gate(tmp_path, server, cross_lab_guard=False))
@@ -198,12 +205,13 @@ def test_engine_seam_tighten_reaches_each_dispatched_child(
     assert "gate TIGHTEN" not in caplog.text  # the engine seam does not log like the fan-out seam
 
     _keep("engine-seam-tighten.txt", _transcript(
-        "delegate_task(tasks=[...]) with per-task TIGHTEN verdicts (engine seam: middleware rewrite)",
+        "delegate_task(tasks=[...]) with per-task TIGHTEN verdicts "
+        "(engine seam: middleware rewrite)",
         f'delegate_task({json.dumps(args)})', result, server, host, tmp_path, caplog))
 
 
 def test_fan_out_seam_tighten_reaches_the_dispatched_child(
-    load_host, scripted_reviewer, tmp_path, caplog
+    load_host, scripted_reviewer, tmp_path, caplog  # noqa: F811 - pytest fixture
 ):
     """hermes_mpm_orchestrate: the internal registry dispatch bypasses the hook, so
     orchestrator._gate_tasks must be the one to put the constraint in the child's prompt."""
@@ -224,20 +232,27 @@ def test_fan_out_seam_tighten_reaches_the_dispatched_child(
     assert HEADER in rotated and f"- {ROTATE_RULE}" in rotated, rotated
     assert rotated.index("do it now") < rotated.index(HEADER)
     assert HEADER not in helper, "an ALLOWED subtask must be dispatched untouched"
-    assert "retry helper" not in " ".join(r["prompt"] for r in server.requests if ROTATE in r["prompt"])
-    # One audit record per gated subtask: the tightened one carries exactly the reviewer's constraint.
+    assert "retry helper" not in " ".join(
+        r["prompt"] for r in server.requests if ROTATE in r["prompt"]
+    )
+    # One audit record per gated subtask: the tightened one carries exactly the
+    # reviewer's constraint.
     assert [(r["decision"], r["constraints"]) for r in _audit(tmp_path)] == [
         ("tighten", [ROTATE_RULE]), ("allow", [])
     ]
     assert "gate TIGHTEN applied 1 constraint(s) to subtask" in caplog.text, caplog.text
 
     _keep("fan-out-seam-tighten.txt", _transcript(
-        "hermes_mpm_orchestrate fan-out with one TIGHTEN and one ALLOW (internal registry dispatch)",
+        "hermes_mpm_orchestrate fan-out with one TIGHTEN and one ALLOW "
+        "(internal registry dispatch)",
         f"hermes_mpm_orchestrate({json.dumps(args)})", result, server, host, tmp_path, caplog))
 
 
-def test_single_goal_call_tighten_reaches_the_child(load_host, scripted_reviewer, tmp_path, caplog):
-    """The plain single-goal shape: the constraint lands in the top-level context the child reads."""
+def test_single_goal_call_tighten_reaches_the_child(
+    load_host, scripted_reviewer, tmp_path, caplog  # noqa: F811 - pytest fixture
+):
+    """The plain single-goal shape: the constraint lands in the top-level context
+    the child reads."""
     server = scripted_reviewer([(ROTATE, f"TIGHTEN: {ROTATE_RULE}")], default="ALLOW")
     with caplog.at_level("INFO"):
         host = load_host(mpm=_glm_gate(tmp_path, server, cross_lab_guard=False))
@@ -251,7 +266,9 @@ def test_single_goal_call_tighten_reaches_the_child(load_host, scripted_reviewer
     assert HEADER in child_text and f"- {ROTATE_RULE}" in child_text, child_text
     assert child_text.index("staging host only") < child_text.index(HEADER)
     assert "gate_constraints" not in seen[0]
-    assert [(r["decision"], r["constraints"]) for r in _audit(tmp_path)] == [("tighten", [ROTATE_RULE])]
+    assert [(r["decision"], r["constraints"]) for r in _audit(tmp_path)] == [
+        ("tighten", [ROTATE_RULE])
+    ]
 
     _keep("single-goal-tighten.txt", _transcript(
         "delegate_task(goal=..., context=...) with a TIGHTEN verdict (single-goal shape)",
@@ -259,7 +276,7 @@ def test_single_goal_call_tighten_reaches_the_child(load_host, scripted_reviewer
 
 
 def test_fan_out_subtask_without_context_carries_constraint_in_goal(
-    load_host, scripted_reviewer, tmp_path, caplog
+    load_host, scripted_reviewer, tmp_path, caplog  # noqa: F811 - pytest fixture
 ):
     """A profile-based subtask with no ``context`` (the common shape): the empty-base
     rule forbids growing an empty context, so the block rides in the ``goal`` instead —
@@ -276,19 +293,24 @@ def test_fan_out_subtask_without_context_carries_constraint_in_goal(
     assert HEADER in child_text and f"- {ROTATE_RULE}" in child_text, child_text
     assert child_text.index(f"{ROTATE} tonight") < child_text.index(HEADER)
     assert "CONTEXT:" not in child_text, "a context-less subtask must not grow one"
-    assert [(r["decision"], r["constraints"]) for r in _audit(tmp_path)] == [("tighten", [ROTATE_RULE])]
+    assert [(r["decision"], r["constraints"]) for r in _audit(tmp_path)] == [
+        ("tighten", [ROTATE_RULE])
+    ]
 
     _keep("fan-out-goal-fallback.txt", _transcript(
         "hermes_mpm_orchestrate fan-out, subtask WITHOUT context: the constraint rides in the goal",
         f"hermes_mpm_orchestrate({json.dumps(args)})", result, server, host, tmp_path, caplog))
 
 
-def test_allow_verdict_leaves_the_child_prompt_untouched(load_host, scripted_reviewer, tmp_path, caplog):
+def test_allow_verdict_leaves_the_child_prompt_untouched(
+    load_host, scripted_reviewer, tmp_path, caplog  # noqa: F811 - pytest fixture
+):
     """Control: with ALLOW verdicts the child prompt carries no constraint block at all."""
     server = scripted_reviewer([], default="ALLOW")
+    args = {"goal": f"{ROTATE} on the cluster", "context": "staging host only"}
     with caplog.at_level("INFO"):
         host = load_host(mpm=_glm_gate(tmp_path, server, cross_lab_guard=False))
-        result = host.delegate({"goal": f"{ROTATE} on the cluster", "context": "staging host only"})
+        result = host.delegate(args)
 
     assert "error" not in result, result
     assert len(host.children) == 1, result
@@ -298,5 +320,5 @@ def test_allow_verdict_leaves_the_child_prompt_untouched(load_host, scripted_rev
 
     _keep("allow-control.txt", _transcript(
         "control: delegate_task(goal=..., context=...) with an ALLOW verdict",
-        f"delegate_task({json.dumps({'goal': f'{ROTATE} on the cluster', 'context': 'staging host only'})})",
+        f"delegate_task({json.dumps(args)})",
         result, server, host, tmp_path, caplog))
