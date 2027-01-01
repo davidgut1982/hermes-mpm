@@ -8,7 +8,8 @@ single choke point worth gating. Two seams cover both decision paths: the
 ``pre_tool_call`` hook applies the BLOCK path (returns an error message).
 What: Filters to delegate_task only; tiers each call; reviews gated tiers once
 per tool_call_id (memoized); enforces tighten-only; audits every decision. Batch
-calls (tasks=[...]) review each task and block the whole call if any task blocks.
+calls (tasks=[...], or a JSON-array string stock recovers into a batch) review
+each task and block the whole call if any task blocks.
 Test: memoization (1 reviewer call across both seams); no-op on non-delegate;
 batch reviews each task; fail-closed override blocks all.
 """
@@ -21,7 +22,7 @@ from .audit import AuditStore
 from .config import ReviewGateConfig
 from .reviewer import ReviewerConfig, build_prompt, call_reviewer
 from .tiering import classify_blast_radius
-from .tighten import apply_constraints, validate_tighten
+from .tighten import apply_constraints, coerce_tasks, validate_tighten
 from .verdict import Verdict, parse_verdict
 
 logger = logging.getLogger("hermes_mpm.gate")
@@ -64,7 +65,7 @@ class ReviewGateAdapter:
 
         verdict = self._get_or_review(tool_call_id, tool_name, args)
         if verdict.decision == "tighten" and verdict.added_constraints:
-            tightened = self._apply_constraints(
+            tightened = apply_constraints(
                 args, verdict.added_constraints, verdict.per_task_constraints
             )
             ok, _reason = validate_tighten(args, tightened)
@@ -149,10 +150,12 @@ class ReviewGateAdapter:
             self._record(tool_call_id, tool_name, args, blast, verdict)
             return verdict
 
-        tasks = args.get("tasks")
-        if isinstance(tasks, list) and tasks:
+        tasks = coerce_tasks(args.get("tasks"))
+        if tasks:
             # Fields beside ``tasks`` (images, output_schema, ...) can reach the
-            # child too, so every task is reviewed together with them.
+            # child too, so every task is reviewed together with them. A batch
+            # may arrive as a JSON-array string; it is reviewed per task like a
+            # list batch, since that is what stock dispatches.
             shared = {k: v for k, v in args.items() if k != "tasks"}
             verdict = self._review_batch(tasks, shared)
         else:
@@ -210,26 +213,7 @@ class ReviewGateAdapter:
             )
         return Verdict(decision="allow", added_constraints=[], reason="")
 
-    # ── helpers ─────────────────────────────────────────────────────────────
-
-    @staticmethod
-    def _apply_constraints(
-        args: dict, constraints: list[str], per_task: list[list[str]] | None = None
-    ) -> dict:
-        """Append reviewer constraints to a copy of args (never mutate in place).
-
-        Why: B1 — stock v1.1.1 ``delegate_task`` has no ``gate_constraints``
-        parameter, so the old top-level key never reached the child. Constraints
-        now travel inside each task's ``context`` (fallback ``goal``), which is
-        what the child prompt is built from. For a batch, ``per_task`` keeps
-        each task's constraints with that task instead of broadcasting the
-        whole batch to every child.
-        What: Delegates to :func:`hermes_mpm.gate.tighten.apply_constraints`.
-        Test: test_gate.py middleware tighten tests assert the block lands in
-        the dispatched task's context, and the batch test asserts each task
-        carries only its own constraint.
-        """
-        return apply_constraints(args, constraints, per_task=per_task)
+    # ── helpers ──────────────────────────────────────────────────────────────
 
     def _record(
         self, tool_call_id, tool_name: str, args: dict, blast: str, verdict: Verdict

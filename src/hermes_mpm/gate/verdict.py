@@ -19,9 +19,9 @@ class Verdict:
 
     ``added_constraints`` is the flat list every seam can audit and apply. For a
     batch tighten, ``per_task_constraints`` is index-aligned with
-    ``args["tasks"]`` (empty list for an allow/block task) so each dispatched
-    task carries only the constraints written for it; None for every other
-    verdict.
+    ``args["tasks"]`` (a JSON-array string is parsed first; empty list for an
+    allow/block task) so each dispatched task carries only the constraints
+    written for it; None for every other verdict.
     """
 
     decision: Literal["allow", "tighten", "block"]

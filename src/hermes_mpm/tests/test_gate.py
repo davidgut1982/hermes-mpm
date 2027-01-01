@@ -76,6 +76,18 @@ def test_tiering_merge_adjacent_batch():
     assert tiering.classify_blast_radius("delegate_task", args) == "merge_adjacent"
 
 
+def test_tiering_json_string_batch_tiers_like_the_list_batch():
+    """B1: a JSON-array string is a batch stock recovers, so it must tier exactly
+    like the equivalent list (merge_adjacent for several tasks, by goal for one);
+    a string that is not a JSON array falls back to the top-level goal."""
+    batch = [{"goal": "run the tests"}, {"goal": "format the code"}]
+    as_str = json.dumps(batch)
+    assert tiering.classify_blast_radius("delegate_task", {"tasks": as_str}) == "merge_adjacent"
+    one = json.dumps([{"goal": "rotate the auth keys"}])
+    assert tiering.classify_blast_radius("delegate_task", {"tasks": one}) == "elevated"
+    assert tiering.classify_blast_radius("delegate_task", {"tasks": "[not json"}) == "standard"
+
+
 def test_tiering_standard_default():
     assert tiering.classify_blast_radius("delegate_task", {"goal": "run the tests"}) == "standard"
 
@@ -369,6 +381,90 @@ def test_apply_constraints_per_task_keeps_constraints_with_their_own_task():
     assert "- read-only" in single["tasks"][0]["context"]
 
 
+def test_coerce_tasks_matches_stock_recovery():
+    """B1: a tasks value is normalized the way stock v1.1.1 normalizes it before
+    dispatch — a list passes through, a JSON-array string is parsed, everything
+    else is not a batch."""
+    batch = [{"goal": "a"}, {"goal": "b"}]
+    assert tighten_mod.coerce_tasks(batch) is batch
+    assert tighten_mod.coerce_tasks(json.dumps(batch)) == batch
+    assert tighten_mod.coerce_tasks('  [ {"goal": "a"} ]  ') == [{"goal": "a"}]
+    assert tighten_mod.coerce_tasks("[]") == []
+    assert tighten_mod.coerce_tasks("[not json") is None
+    assert tighten_mod.coerce_tasks('{"goal": "a"}') is None
+    assert tighten_mod.coerce_tasks("") is None
+    assert tighten_mod.coerce_tasks(None) is None
+    assert tighten_mod.coerce_tasks({"goal": "a"}) is None
+
+
+def test_apply_constraints_json_string_tasks_tightened_inside_the_encoded_batch():
+    """B1: a JSON-array STRING tasks value is a batch stock recovers into real
+    children while ignoring the top-level context/goal, so the block must land
+    inside the encoded tasks (per task when per_task is given) and the field
+    must stay a string stock can still recover."""
+    base = {
+        "tasks": json.dumps([
+            {"profile": "engineer", "goal": "rotate keys", "context": "staging"},
+            {"profile": "search", "goal": "research rotation practice", "context": "read-only"},
+        ]),
+        "context": "shared context",
+    }
+    original = base["tasks"]
+    out = tighten_mod.apply_constraints(
+        base, ["do not modify files", "cite sources"],
+        per_task=[["do not modify files"], ["cite sources"]],
+    )
+    assert isinstance(out["tasks"], str), "the field must stay a string stock can recover"
+    parsed = json.loads(out["tasks"])
+    assert "- do not modify files" in parsed[0]["context"]
+    assert "cite sources" not in parsed[0]["context"]
+    assert "- cite sources" in parsed[1]["context"]
+    assert "do not modify files" not in parsed[1]["context"]
+    assert out["context"] == "shared context", "the batch form never reads the top-level context"
+    assert base["tasks"] == original, "base args must not be mutated"
+    ok, reason = tighten_mod.validate_tighten(base, out)
+    assert ok, f"JSON-string batch tightening must validate: {reason}"
+
+    # per_task=None keeps the flat behaviour inside the encoded batch.
+    flat = tighten_mod.apply_constraints(base, ["read-only"])
+    assert isinstance(flat["tasks"], str)
+    assert all("- read-only" in t["context"] for t in json.loads(flat["tasks"]))
+    ok, reason = tighten_mod.validate_tighten(base, flat)
+    assert ok, reason
+
+    # The proof is element-wise on the parsed batch, not a string-prefix check.
+    dropped = json.loads(out["tasks"])
+    del dropped[0]["context"]
+    ok, reason = tighten_mod.validate_tighten(base, {**base, "tasks": json.dumps(dropped)})
+    assert not ok and "context" in reason
+    reordered = json.dumps([parsed[1], parsed[0]])
+    ok, _reason = tighten_mod.validate_tighten(base, {**base, "tasks": reordered})
+    assert not ok, "reordered tasks must be rejected inside the encoded batch too"
+    # A proposed string that is no longer a JSON array cannot be proven -> rejected.
+    ok, _reason = tighten_mod.validate_tighten(base, {**base, "tasks": "[not json"})
+    assert not ok
+
+
+def test_apply_constraints_non_json_array_string_tasks_is_single_goal_call():
+    """B1: a tasks string that is not a JSON array is not a batch stock can
+    recover, so the block lands in the top-level context/goal like a single-goal
+    call and the string is left untouched."""
+    base = {"tasks": "[not json", "goal": "rotate the auth keys", "context": "staging"}
+    out = tighten_mod.apply_constraints(base, ["staging only"])
+    assert out["tasks"] == "[not json"
+    assert out["context"].startswith("staging") and "- staging only" in out["context"]
+    ok, reason = tighten_mod.validate_tighten(base, out)
+    assert ok, reason
+
+    # JSON that parses to a non-list is not a batch either.
+    base2 = {"tasks": '{"goal": "rotate the auth keys"}', "goal": "rotate the auth keys"}
+    out2 = tighten_mod.apply_constraints(base2, ["staging only"])
+    assert out2["tasks"] == '{"goal": "rotate the auth keys"}'
+    assert out2["goal"].startswith("rotate the auth keys") and "- staging only" in out2["goal"]
+    ok, reason = tighten_mod.validate_tighten(base2, out2)
+    assert ok, reason
+
+
 def test_tighten_tasks_list_of_dicts_elementwise():
     """B1: Rule 3 compares task dicts element-wise — grown context valid, removed key invalid.
 
@@ -492,6 +588,50 @@ def test_middleware_tighten_legacy_empty_tasks_lands_in_top_level_context(tmp_pa
     assert "- staging only" in result["args"]["context"]
     ok, reason = tighten_mod.validate_tighten(args, result["args"])
     assert ok, reason
+
+
+def test_middleware_json_string_batch_reviewed_per_task_and_tightened_in_string(tmp_path):
+    """B1 (engine seam, JSON-string batch): stock recovers a JSON-array string
+    into a real batch, so the gate must review it per task (not as one opaque
+    goal) and deliver each task's own constraint inside the encoded string; the
+    top-level context is never read by the batch form, so it must stay put."""
+    adapter = _make_adapter(tmp_path)
+    args = {
+        "tasks": json.dumps([
+            {"profile": "engineer", "goal": "rotate the auth keys", "context": "staging"},
+            {"profile": "search", "goal": "research rotation practice", "context": "read-only"},
+        ]),
+        "context": "",
+    }
+
+    def _fake_reviewer(prompt, config):
+        if "rotate the auth keys" in prompt:
+            return "TIGHTEN: do not modify files"
+        if "research rotation practice" in prompt:
+            return "TIGHTEN: cite sources"
+        return "ALLOW"
+
+    with patch("hermes_mpm.gate.adapter.call_reviewer", side_effect=_fake_reviewer) as mock_call:
+        result = adapter.middleware_callback("delegate_task", args, tool_call_id="mw-json-batch")
+    assert mock_call.call_count == 2, "a JSON-string batch must be reviewed per task"
+    assert isinstance(result, dict) and "args" in result, (
+        f"JSON-string batch tighten must rewrite args; got {result!r}"
+    )
+    assert isinstance(result["args"]["tasks"], str)
+    tasks = json.loads(result["args"]["tasks"])
+    assert "- do not modify files" in tasks[0]["context"]
+    assert "cite sources" not in tasks[0]["context"]
+    assert "- cite sources" in tasks[1]["context"]
+    assert "do not modify files" not in tasks[1]["context"]
+    assert result["args"]["context"] == "", "the batch form never reads the top-level context"
+    ok, reason = tighten_mod.validate_tighten(args, result["args"])
+    assert ok, reason
+
+    audit_lines = (tmp_path / "audit.jsonl").read_text().splitlines()
+    records = [json.loads(line) for line in audit_lines if line.strip()]
+    rec = [r for r in records if r.get("tool_call_id") == "mw-json-batch"]
+    assert len(rec) == 1 and rec[0]["decision"] == "tighten"
+    assert rec[0]["constraints"] == ["do not modify files", "cite sources"]
 
 
 # ── 4. CROSS-LAB GUARD ──────────────────────────────────────────────────────

@@ -11,6 +11,8 @@ Test: identical -> valid; key removed -> invalid; list shrunk -> invalid;
 
 from __future__ import annotations
 
+import json
+
 # Keys that grant capability — must not appear unless already in base.
 _GRANT_KEYS = ("tools", "grant_tools", "permissions", "allowed_tools", "grants")
 
@@ -58,6 +60,31 @@ def _append_to_fields(target: dict, constraints) -> bool:
     return True
 
 
+def coerce_tasks(value) -> list | None:
+    """Normalize a ``tasks`` value the way stock v1.1.1 ``delegate_task`` does.
+
+    Why: Stock recovers a JSON-array STRING into a real batch
+    (``_recover_tasks_from_json_string``) and then ignores the top-level
+    ``goal``/``context``; the gate must see that same batch or a TIGHTEN lands
+    in fields the children never read.
+    What: A list is returned as is; a str that ``json.loads()`` to a list
+    returns that list; anything else (unparseable string, non-list JSON,
+    None, other types) returns None.
+    Test: list -> same list; json-array str -> parsed list; '[not json',
+    '{"goal": "x"}', '' and None -> None.
+    """
+    if isinstance(value, list):
+        return value
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(parsed, list):
+            return parsed
+    return None
+
+
 def apply_constraints(
     base_args: dict, constraints, per_task: list[list[str]] | None = None
 ) -> dict:
@@ -68,33 +95,43 @@ def apply_constraints(
     from: each task's `context` (fallback `goal`), or the top-level
     `context`/`goal` for a single-goal call. In a batch, a constraint the
     reviewer wrote for one task must not be injected into its siblings, so the
-    batch seam passes ``per_task`` (index-aligned with ``tasks``).
-    What: Never mutates `base_args`. A non-empty ``tasks`` list is a batch:
-    with ``per_task`` of matching length each task gets only its own entry (an
-    empty entry leaves the task untouched), otherwise the flat ``constraints``
-    go to every task. An empty ``tasks`` list (the legacy ``{"tasks": [],
-    "goal": ...}`` shape, which the reviewer sees as a single-goal call) and a
-    missing list both fall through to the top-level `context`/`goal`. Output
-    always passes `validate_tighten`.
+    batch seam passes ``per_task`` (index-aligned with ``tasks``). A batch may
+    arrive as a JSON-array string, which stock recovers into a real batch while
+    ignoring the top-level `context`/`goal`, so that shape is tightened inside
+    the encoded tasks and handed back as a string stock can still recover.
+    What: Never mutates `base_args`. A non-empty batch (a ``tasks`` list, or a
+    JSON-array string) is tightened task by task: with ``per_task`` of matching
+    length each task gets only its own entry (an empty entry leaves the task
+    untouched), otherwise the flat ``constraints`` go to every task. An empty
+    ``tasks`` list (the legacy ``{"tasks": [], "goal": ...}`` shape, which the
+    reviewer sees as a single-goal call), a missing list and a string that is
+    not a JSON array all fall through to the top-level `context`/`goal`.
+    Output always passes `validate_tighten`.
     Test: tasks=[...] -> every task carries the block; single goal -> top-level
     context grows; tasks=[] + goal -> top-level context grows; per_task -> each
     task carries only its own constraint and an empty entry leaves the task
-    untouched; result validates as an append-only tightening.
+    untouched; JSON-array string -> the field stays a str carrying the
+    tightened batch; result validates as an append-only tightening.
     """
     base_args = base_args or {}
     constraints = list(constraints or [])
     tightened = dict(base_args)
-    tasks = tightened.get("tasks")
-    if isinstance(tasks, list) and tasks:
-        tightened["tasks"] = [dict(t) if isinstance(t, dict) else t for t in tasks]
+    raw_tasks = tightened.get("tasks")
+    tasks = coerce_tasks(raw_tasks)
+    if tasks:
+        tightened_tasks = [dict(t) if isinstance(t, dict) else t for t in tasks]
         if per_task is not None and len(per_task) == len(tasks):
-            for t, own in zip(tightened["tasks"], per_task, strict=True):
+            for t, own in zip(tightened_tasks, per_task, strict=True):
                 if isinstance(t, dict) and own:
                     _append_to_fields(t, list(own))
-            return tightened
-        for t in tightened["tasks"]:
-            if isinstance(t, dict):
-                _append_to_fields(t, constraints)
+        else:
+            for t in tightened_tasks:
+                if isinstance(t, dict):
+                    _append_to_fields(t, constraints)
+        if isinstance(raw_tasks, str):
+            tightened["tasks"] = json.dumps(tightened_tasks, ensure_ascii=False)
+        else:
+            tightened["tasks"] = tightened_tasks
         return tightened
     _append_to_fields(tightened, constraints)
     return tightened
@@ -183,6 +220,16 @@ def validate_tighten(base_args: dict, proposed_args: dict) -> tuple[bool, str]:
         # proposed value would vacuously pass startswith(""), bypassing the guard.
         # If base is empty, proposed must also be empty.
         if isinstance(base_val, str) and isinstance(prop_val, str):
+            if key == "tasks":
+                base_tasks = coerce_tasks(base_val)
+                prop_tasks = coerce_tasks(prop_val)
+                if base_tasks is not None and prop_tasks is not None:
+                    # A string-encoded batch is a container, not prose: prove it
+                    # element-wise like a list instead of by string prefix.
+                    ok, reason = _is_elementwise_tightening(base_tasks, prop_tasks)
+                    if not ok:
+                        return False, f"key 'tasks': {reason}"
+                    continue
             if base_val == "" and prop_val != "":
                 return False, (
                     f"key '{key}' base value is empty; proposed must also be empty "
