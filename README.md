@@ -149,7 +149,9 @@ qa gate is enforced by `no-mistakes`, not by self-reported evidence:
   reported as in progress), never duplicated. `in_progress: true` means wait
   and re-verify later; do not start another.
 - A qa pass is bound to the commit it validated: commit again and the next
-  `pipeline_transition` reopens qa for re-verification.
+  `pipeline_transition` reopens qa for re-verification. The pass also records
+  a digest of the working tree (`git status --porcelain` + `git diff HEAD`),
+  so uncommitted edits made after the pass are refused the same way.
 - qa cannot be skipped: `skip_phases` must not include `qa` and
   `pipeline_transition` cannot jump over a phase that is neither verified
   (done) nor skipped.

@@ -89,8 +89,8 @@ def _gate_at(head: str) -> dict:
     return {**_gate(True), "run_id": f"01AT{head}", "head": head}
 
 
-def _record_pass(task_id: str, head: str) -> None:
-    """Mark qa done with a hard-gate pass bound to *head*."""
+def _record_pass(task_id: str, head: str, digest: str | None = None) -> None:
+    """Mark qa done with a hard-gate pass bound to *head* (and a worktree digest)."""
     _pipelines[task_id]["phases"]["qa"]["status"] = "done"
     _pipelines[task_id]["phases"]["qa"]["evidence"].append(
         {
@@ -101,6 +101,7 @@ def _record_pass(task_id: str, head: str) -> None:
             "timestamp": 0,
             "hard_gate": True,
             "head": head,
+            "worktree_digest": digest,
         }
     )
 
@@ -440,6 +441,43 @@ class TestTransitionHeadBinding:
 
         assert out["success"] is True and out["current_phase"] == "documentation"
         assert _pipelines["t-code"]["phases"]["qa"]["status"] == "done"
+
+    @patch("hermes_mpm.pipeline._worktree_digest", return_value="ffff0000ffff")
+    @patch("hermes_mpm.pipeline._current_head", return_value="aaaa1111")
+    def test_transition_refused_when_worktree_changed_after_pass(self, _head, _digest):
+        """Uncommitted edits after a pass: HEAD unchanged but the tree differs -> refused."""
+        _init_code("t-code", "qa")
+        _record_pass("t-code", "aaaa1111", digest="dddd4444dddd")
+
+        out = json.loads(handle_transition({"task_id": "t-code", "phase": "documentation"}))
+
+        assert out["success"] is False and "working tree" in out["error"]
+        assert out["validated_digest"] == "dddd4444dddd" and out["current_digest"] == "ffff0000ffff"
+        assert _pipelines["t-code"]["phases"]["qa"]["status"] == "active"
+        assert _pipelines["t-code"]["current_phase"] == "qa"
+        # the stale pass is kept for the record
+        assert len(_gate_evidence(_pipelines["t-code"]["phases"]["qa"])) == 1
+
+    @patch("hermes_mpm.pipeline._worktree_digest", return_value="dddd4444dddd")
+    @patch("hermes_mpm.pipeline._current_head", return_value="aaaa1111")
+    def test_transition_allowed_when_worktree_digest_matches(self, _head, _digest):
+        _init_code("t-code", "qa")
+        _record_pass("t-code", "aaaa1111", digest="dddd4444dddd")
+
+        out = json.loads(handle_transition({"task_id": "t-code", "phase": "documentation"}))
+
+        assert out["success"] is True and out["current_phase"] == "documentation"
+
+    @patch("hermes_mpm.pipeline._worktree_digest", return_value=None)
+    @patch("hermes_mpm.pipeline._current_head", return_value="aaaa1111")
+    def test_transition_digest_unknown_skips_worktree_check(self, _head, _digest):
+        """git unavailable for the digest -> the check is skipped, HEAD binding still applies."""
+        _init_code("t-code", "qa")
+        _record_pass("t-code", "aaaa1111", digest="dddd4444dddd")
+
+        out = json.loads(handle_transition({"task_id": "t-code", "phase": "documentation"}))
+
+        assert out["success"] is True
 
     @patch("hermes_mpm.pipeline._current_head")
     def test_transition_without_gate_evidence_does_not_read_head(self, mock_head):
@@ -818,3 +856,32 @@ class TestCompletionStatus:
         )
 
         assert out["success"] is True
+
+
+class TestSkipRefusalRevokesStalePass:
+    """R2-F3: recover's refusal must not leave a stale 'done' transitionable."""
+
+    @patch("hermes_mpm.pipeline._enforce_hard_gate", return_value=_gate(False))
+    def test_skip_refusal_reopens_a_done_qa(self, _mock_gate):
+        _init_code("t-revoke", "qa")
+        _record_pass("t-revoke", "aaaa1111")
+
+        out = json.loads(handle_recover({"task_id": "t-revoke", "strategy": "skip"}))
+
+        assert out["success"] is False and out["bypassed"] is False
+        assert _pipelines["t-revoke"]["phases"]["qa"]["status"] == "active"
+        assert _pipelines["t-revoke"]["current_phase"] == "qa"
+        assert len(_gate_evidence(_pipelines["t-revoke"]["phases"]["qa"])) == 1  # kept
+
+    @patch(
+        "hermes_mpm.pipeline._enforce_hard_gate",
+        return_value={**_gate(False), "outcome": "running", "details": "still running"},
+    )
+    def test_skip_in_progress_reopens_a_done_qa(self, _mock_gate):
+        _init_code("t-revoke2", "qa")
+        _record_pass("t-revoke2", "aaaa1111")
+
+        out = json.loads(handle_recover({"task_id": "t-revoke2", "strategy": "skip"}))
+
+        assert out["success"] is False and out["in_progress"] is True
+        assert _pipelines["t-revoke2"]["phases"]["qa"]["status"] == "active"

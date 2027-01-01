@@ -23,6 +23,7 @@ from hermes_mpm.hard_gate import (
     _check_repo_initialized,
     _parse_toon_status,
     _repo_lock,
+    _worktree_digest,
     run_hard_gate,
 )
 from hermes_mpm.pipeline import (
@@ -715,7 +716,9 @@ class TestRunHardGateAttach:
 
         assert result.passed is False and result.outcome == "running"
         assert result.run_id == "01MBRUNNING01"
-        assert len(calls) == 1 and "status" in calls[0], "only axi status must be called"
+        # pass binding may add git calls; only no-mistakes commands count here
+        nm = [c for c in calls if c[0] == "no-mistakes"]
+        assert len(nm) == 1 and "status" in nm[0], "only axi status must be called"
 
     @patch("hermes_mpm.hard_gate._current_head", return_value="1111aaaa")
     @patch("hermes_mpm.hard_gate._check_repo_initialized", return_value=True)
@@ -733,7 +736,8 @@ class TestRunHardGateAttach:
             result = run_hard_gate(repo_path="/tmp/repo", intent="x", skip_steps=["push"])
 
         assert result.passed is True and result.run_id == "01MBNEWRUN001"
-        assert len(cmds) == 2 and "status" in cmds[0] and "run" in cmds[1]
+        nm = [c for c in cmds if c[0] == "no-mistakes"]  # pass binding adds git calls
+        assert len(nm) == 2 and "status" in nm[0] and "run" in nm[1]
         assert "--skip" in cmds[1] and "push" in cmds[1]
 
     @patch("hermes_mpm.hard_gate._current_head", return_value="fd0b8579")
@@ -784,7 +788,8 @@ class TestRunHardGateAttach:
             result = run_hard_gate(repo_path="/tmp/repo", intent="x")
 
         assert result.passed is True and result.run_id == "01MBNEWRUN001"
-        assert len(cmds) == 2 and "status" in cmds[0] and "run" in cmds[1]
+        nm = [c for c in cmds if c[0] == "no-mistakes"]  # pass binding adds git calls
+        assert len(nm) == 2 and "status" in nm[0] and "run" in nm[1]
 
     @patch("hermes_mpm.hard_gate._current_head", return_value="fd0b8579")
     @patch("hermes_mpm.hard_gate._check_repo_initialized", return_value=True)
@@ -802,7 +807,8 @@ class TestRunHardGateAttach:
             result = run_hard_gate(repo_path="/tmp/repo", intent="x")
 
         assert result.passed is True and result.run_id == "01MBNEWRUN001"
-        assert len(cmds) == 2 and "status" in cmds[0] and "run" in cmds[1]
+        nm = [c for c in cmds if c[0] == "no-mistakes"]  # pass binding adds git calls
+        assert len(nm) == 2 and "status" in nm[0] and "run" in nm[1]
 
     @patch("hermes_mpm.hard_gate._current_head", return_value="fd0b8579")
     @patch("hermes_mpm.hard_gate._check_repo_initialized", return_value=True)
@@ -945,3 +951,64 @@ outcome: passed
         assert "repo lock" in result.details
         assert "01MBWEAKRUN01" in result.details and "passed but unenforced" in result.details
         assert "review=skipped" in result.details
+
+
+# ---------------------------------------------------------------------------
+# Pass binding — head backfill + worktree digest (R2-F1, R2-F2)
+# ---------------------------------------------------------------------------
+
+
+class TestPassBinding:
+    """A pass is bound to the repo state it validated before it is returned."""
+
+    @patch("hermes_mpm.hard_gate._worktree_digest", return_value="deadbeefdeadbeef")
+    @patch("hermes_mpm.hard_gate._current_head", return_value="abc12345")
+    @patch("hermes_mpm.hard_gate._check_repo_initialized", return_value=True)
+    @patch("hermes_mpm.hard_gate._check_no_mistakes_available", return_value=(True, "v1.35"))
+    def test_headless_pass_is_backfilled_and_digest_recorded(self, _a, _i, _h, _d):
+        """TOON output without a head: line -> head comes from the repo; digest recorded."""
+        headless = _PASSED_STATUS.replace("  head: fd0b8579\n", "")
+        outputs = iter([_run_mock(stdout=""), _run_mock(stdout=headless)])
+
+        with patch("hermes_mpm.hard_gate.subprocess.run", side_effect=lambda c, **k: next(outputs)):
+            result = run_hard_gate(repo_path="/tmp/repo", intent="x")
+
+        assert result.passed is True
+        assert result.head == "abc12345"
+        assert result.worktree_digest == "deadbeefdeadbeef"
+        assert result.to_dict()["worktree_digest"] == "deadbeefdeadbeef"
+
+    @patch("hermes_mpm.hard_gate._worktree_digest", return_value="deadbeefdeadbeef")
+    @patch("hermes_mpm.hard_gate._current_head", return_value="abc12345")
+    @patch("hermes_mpm.hard_gate._check_repo_initialized", return_value=True)
+    @patch("hermes_mpm.hard_gate._check_no_mistakes_available", return_value=(True, "v1.35"))
+    def test_reported_head_is_kept(self, _a, _i, _h, _d):
+        """A head reported by the gate is authoritative; only the digest is added."""
+        outputs = iter([_run_mock(stdout=""), _run_mock(stdout=_PASSED_STATUS)])
+
+        with patch("hermes_mpm.hard_gate.subprocess.run", side_effect=lambda c, **k: next(outputs)):
+            result = run_hard_gate(repo_path="/tmp/repo", intent="x")
+
+        assert result.head == "fd0b8579" and result.worktree_digest == "deadbeefdeadbeef"
+
+    def test_worktree_digest_hashes_status_and_diff(self):
+        import hashlib
+
+        outputs = iter(
+            [_run_mock(stdout=" M src/a.py\n?? new.txt\n"), _run_mock(stdout="diff --git a/x\n")]
+        )
+
+        def fake_run(cmd, **_kw):
+            assert cmd[0] == "git"
+            return next(outputs)
+
+        with patch("hermes_mpm.hard_gate.subprocess.run", side_effect=fake_run):
+            digest = _worktree_digest("/tmp/repo")
+
+        expected = hashlib.sha256(b" M src/a.py\n?? new.txt\n\0diff --git a/x\n").hexdigest()
+        assert digest == expected
+
+    def test_worktree_digest_none_when_git_fails(self):
+        outputs = iter([_run_mock(stdout="", returncode=128), _run_mock(stdout="")])
+        with patch("hermes_mpm.hard_gate.subprocess.run", side_effect=lambda c, **k: next(outputs)):
+            assert _worktree_digest("/tmp/repo") is None

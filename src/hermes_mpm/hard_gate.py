@@ -22,6 +22,7 @@ started.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import shutil
@@ -78,6 +79,9 @@ class GateResult:
     details: str
     steps: dict[str, str]  # step_name -> status
     head: Optional[str] = None  # commit the run validated, when reported
+    # Working-tree state the pass was bound to (see _worktree_digest), so a
+    # transition can refuse uncommitted edits made after the pass.
+    worktree_digest: Optional[str] = None
 
     def to_dict(self) -> dict:
         return {
@@ -87,6 +91,7 @@ class GateResult:
             "details": self.details,
             "steps": self.steps,
             "head": self.head,
+            "worktree_digest": self.worktree_digest,
         }
 
 
@@ -260,6 +265,42 @@ def _current_head(repo_path: str) -> Optional[str]:
         return None
 
 
+def _worktree_digest(repo_path: str) -> Optional[str]:
+    """Digest of the repo's uncommitted state, or None when git is unavailable.
+
+    Why: a pass bound to the commit alone does not catch edits made *after*
+    the pass without a commit — HEAD does not move, so a transition would
+    accept a working tree the gate never validated. Hashing
+    ``git status --porcelain`` together with ``git diff HEAD`` captures both
+    untracked and modified files; the digest is recorded with the pass and
+    compared at transition time.
+    """
+    try:
+        status = subprocess.run(
+            ["git", "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            cwd=repo_path,
+            timeout=10,
+        )
+        diff = subprocess.run(
+            ["git", "diff", "HEAD"],
+            capture_output=True,
+            text=True,
+            cwd=repo_path,
+            timeout=20,
+        )
+    except Exception:
+        return None
+    if status.returncode != 0:
+        return None
+    h = hashlib.sha256()
+    h.update(status.stdout.encode("utf-8", "replace"))
+    h.update(b"\0")
+    h.update(diff.stdout.encode("utf-8", "replace"))
+    return h.hexdigest()
+
+
 def _heads_match(a: Optional[str], b: Optional[str]) -> bool:
     """True when both are known and one is a prefix of the other (short vs long sha)."""
     if not a or not b:
@@ -322,6 +363,27 @@ def _existing_run_status(repo_path: str) -> Optional[GateResult]:
 
 
 def run_hard_gate(
+    repo_path: str,
+    intent: str,
+    skip_steps: Optional[list[str]] = None,
+    timeout: int = 600,
+) -> GateResult:
+    """Run no-mistakes as a real executor gate; bind every pass to the repo state.
+
+    A pass is only meaningful for the state it validated, so a passing result
+    is always bound before it is returned: ``head`` is backfilled from the repo
+    when the TOON output carried none, and ``worktree_digest`` is recorded so
+    a later transition can refuse uncommitted edits made after the pass.
+    """
+    result = _run_hard_gate_inner(repo_path, intent, skip_steps, timeout)
+    if result.passed:
+        if not result.head:
+            result.head = _current_head(repo_path)
+        result.worktree_digest = _worktree_digest(repo_path)
+    return result
+
+
+def _run_hard_gate_inner(
     repo_path: str,
     intent: str,
     skip_steps: Optional[list[str]] = None,

@@ -19,7 +19,7 @@ import threading
 import time
 from typing import Any, Dict, Optional
 
-from .hard_gate import _current_head, _heads_match, run_hard_gate
+from .hard_gate import _current_head, _heads_match, _worktree_digest, run_hard_gate
 
 logger = logging.getLogger("hermes_mpm.pipeline")
 
@@ -321,6 +321,7 @@ def _hard_gate_evidence(gate_result: Dict[str, Any]) -> Dict[str, Any]:
         "timestamp": time.time(),
         "hard_gate": True,
         "head": gate_result.get("head"),
+        "worktree_digest": gate_result.get("worktree_digest"),
     }
 
 
@@ -329,6 +330,14 @@ def _validated_head(phase_data: Dict[str, Any]) -> Optional[str]:
     for ev in reversed(phase_data.get("evidence", [])):
         if ev.get("hard_gate"):
             return ev.get("head")
+    return None
+
+
+def _validated_digest(phase_data: Dict[str, Any]) -> Optional[str]:
+    """Working-tree digest recorded with the phase's most recent hard-gate pass."""
+    for ev in reversed(phase_data.get("evidence", [])):
+        if ev.get("hard_gate"):
+            return ev.get("worktree_digest")
     return None
 
 
@@ -373,6 +382,27 @@ def _record_gate_pass(
     if not any(e.get("hard_gate") for e in evidence):
         evidence.append(_hard_gate_evidence(gate_result))
     _mark_phase_done(pipeline, phase, phase_data)
+
+
+def _revoke_stale_pass(task_id: str, phase: Optional[str]) -> None:
+    """Reopen a phase whose recorded pass no longer holds.
+
+    Called when the gate now fails, is unavailable or is still running for the
+    current state: a stale ``done`` must not be transitionable, whatever the
+    evidence says. The evidence is kept for the record. No-op when the phase is
+    not done or carries no hard-gate pass.
+    """
+    if not phase:
+        return
+    with _pipelines_lock:
+        pipeline = _pipelines.get(task_id)
+        if not pipeline:
+            return
+        phase_data = pipeline["phases"].get(phase)
+        if not phase_data or phase_data["status"] != "done":
+            return
+        if any(e.get("hard_gate") for e in phase_data.get("evidence", [])):
+            phase_data["status"] = "active"
 
 
 # ---------------------------------------------------------------------------
@@ -551,21 +581,43 @@ def handle_transition(args: Dict[str, Any], **_ctx: Any) -> str:
         for bound_phase in [current] + [
             p for p in stepping_over if pipeline["phases"][p]["status"] == "done"
         ]:
-            validated = _validated_head(pipeline["phases"][bound_phase])
-            if validated and pipeline.get("change_layer") == "code" and pipeline.get("repo_path"):
-                now_head = _current_head(pipeline["repo_path"])
-                if not _heads_match(validated, now_head):
-                    pipeline["phases"][bound_phase]["status"] = "active"
+            if pipeline.get("change_layer") != "code" or not pipeline.get("repo_path"):
+                continue
+            phase_evidence = pipeline["phases"][bound_phase]
+            validated = _validated_head(phase_evidence)
+            now_head = _current_head(pipeline["repo_path"]) if validated else None
+            if validated and not _heads_match(validated, now_head):
+                phase_evidence["status"] = "active"
+                return json.dumps(
+                    {
+                        "success": False,
+                        "error": (
+                            f"{bound_phase} was validated at {validated} but HEAD is now "
+                            f"{now_head or 'unknown'} — re-verify the gate for the new commit"
+                        ),
+                        "current_phase": current,
+                        "validated_head": validated,
+                        "current_head": now_head,
+                    }
+                )
+            # Same for uncommitted edits: HEAD did not move, but the working
+            # tree is no longer what the gate validated.
+            validated_digest = _validated_digest(phase_evidence)
+            if validated_digest:
+                now_digest = _worktree_digest(pipeline["repo_path"])
+                if now_digest and now_digest != validated_digest:
+                    phase_evidence["status"] = "active"
                     return json.dumps(
                         {
                             "success": False,
                             "error": (
-                                f"{bound_phase} was validated at {validated} but HEAD is now "
-                                f"{now_head or 'unknown'} — re-verify the gate for the new commit"
+                                f"{bound_phase} was validated with a different working tree "
+                                f"({validated_digest[:12]} vs {now_digest[:12]}) — commit or "
+                                f"revert the uncommitted edits, then re-verify"
                             ),
                             "current_phase": current,
-                            "validated_head": validated,
-                            "current_head": now_head,
+                            "validated_digest": validated_digest,
+                            "current_digest": now_digest,
                         }
                     )
 
@@ -860,6 +912,7 @@ def handle_recover(args: Dict[str, Any], **_ctx: Any) -> str:
         if pipeline and observed_phase == "qa" and layer == "code":
             gate_result = _enforce_hard_gate(pipeline, task_id)
             if gate_result is not None and gate_result["outcome"] == "running":
+                _revoke_stale_pass(task_id, observed_phase)
                 return json.dumps(
                     {
                         "success": False,
@@ -876,6 +929,7 @@ def handle_recover(args: Dict[str, Any], **_ctx: Any) -> str:
                     }
                 )
             if gate_result is None or not gate_result["passed"]:
+                _revoke_stale_pass(task_id, observed_phase)
                 return json.dumps(
                     {
                         "success": False,
