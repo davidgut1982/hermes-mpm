@@ -434,7 +434,11 @@ def test_pipeline_tools_answer_through_the_registry(load_host):
     load_host()
     from tools.registry import registry
 
-    started = registry.dispatch("pipeline_init", {"task_id": "t1", "description": "d"}, task_id="x")
+    started = registry.dispatch(
+        "pipeline_init",
+        {"task_id": "t1", "description": "d", "change_layer": "config"},
+        task_id="x",
+    )
     status = registry.dispatch("pipeline_status", {"task_id": "t1"}, task_id="x")
     assert "error" not in json.loads(started), started
     assert "t1" in status

@@ -25,6 +25,10 @@ of the shipped profile set. It does not support older Hermes releases.
   `lore_gate.enabled: false` turns it off.
 - **Review gate** (`gate/`) — a fail-closed, independent reviewer for
   high-impact `delegate_task` calls (see `review_gate.*` below).
+- **Pipeline tools** (`pipeline.py`, `hard_gate.py`) — six `pipeline_*` tools
+  track a bug fix through six phases; for `code`-layer changes the qa gate
+  is enforced by `no-mistakes`, not self-reported evidence (see
+  [Pipeline hard gate](#pipeline-hard-gate-no-mistakes)).
 - **Profiles** (`profiles.py`) — ships the default set of 22 agent archetypes.
 - **Run tracking** (`runs_db.py`) — every subagent delegation (sync +
   async/background) is recorded to a durable SQLite DB so `hermes mpm runs` can
@@ -123,6 +127,39 @@ logic itself. Surviving subtasks go out in one batched `delegate_task` with
 alongside the aggregated result. If every subtask is blocked, nothing is
 dispatched and the tool returns `{"error": ..., "blocked": [...]}`. v1 is
 caller-supplied subtasks (no LLM decomposition).
+
+## Pipeline hard gate (no-mistakes)
+
+Six `pipeline_*` tools — `init`, `transition`, `record_evidence`,
+`verify_gate`, `status`, `recover` — track a bug fix in memory per `task_id`
+through six phases: research, code-analysis, implementation, code-critic,
+qa, documentation. `pipeline_init` requires `change_layer` (`code`, `config`,
+`prompt` or `skill`); `code` also requires `repo_path`, a git repository
+with a `no-mistakes` gate (`no-mistakes init`). For a `code`-layer change the
+qa gate is enforced by `no-mistakes`, not by self-reported evidence:
+
+- `pipeline_verify_gate` at qa runs `no-mistakes axi run` (push/pr/ci
+  skipped). The run's **outcome** decides: `passed` or `checks-passed` is a
+  pass even while the CI monitor is still running, and counts only when the
+  review, test, document and lint steps all completed. Anything else —
+  no-mistakes missing, repo not initialized, no `repo_path`, failed, still
+  running, error — is refused; there is no self-reported fallback.
+- Before starting a run the gate reads `no-mistakes axi status`: an existing
+  run for the current HEAD is attached (a full pass reused, a running one
+  reported as in progress), never duplicated. `in_progress: true` means wait
+  and re-verify later; do not start another.
+- A qa pass is bound to the commit it validated: commit again and the next
+  `pipeline_transition` reopens qa for re-verification. The pass also records
+  a digest of the working tree (`git status --porcelain` + `git diff HEAD`),
+  so uncommitted edits made after the pass are refused the same way.
+- qa cannot be skipped: `skip_phases` must not include `qa` and
+  `pipeline_transition` cannot jump over a phase that is neither verified
+  (done) nor skipped.
+  `pipeline_recover` with `strategy: skip` at qa invokes the gate — a pass
+  marks the phase **done** (not skipped), anything else is refused (retry or
+  escalate).
+- Hard-gate evidence (`no-mistakes-hard-gate`) is read-only;
+  `pipeline_record_evidence` cannot overwrite it.
 
 ## Run tracking
 
@@ -224,6 +261,8 @@ src/hermes_mpm/
     tighten.py         append-only constraint application + tighten-only validation
     reviewer.py        reviewer HTTP call
     audit.py           redacting JSONL audit store
+  pipeline.py          pipeline_* tools — 6-phase gate, no-mistakes hard gate at qa for code
+  hard_gate.py         no-mistakes executor gate (axi status attach + axi run, fail-closed)
   weather_core.py      deterministic Open-Meteo core (vendored)
   cluster_ops_client.py bounded cluster-ops MCP client (vendored)
   runs_db.py           durable SQLite run-tracking + batch telemetry (init/record/sweep/query/purge)
@@ -240,6 +279,7 @@ src/hermes_mpm/
                        / test_dashboard_plugin_api / test_leaf_batch_hint
                        / test_axi_cheatsheet / test_contract_stock
                        / test_contract_gate_cross_lab / test_contract_gate_tighten
+                       / test_pipeline_recover / test_hard_gate
 tests/
   test_lore_gate.py    parsers, subprocess wrappers and the grounding handler
   test_weather_core.py
