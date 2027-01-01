@@ -412,17 +412,28 @@ def _extract_query(**kw) -> str:
 
     For subagent turns, the goal text is richer than the raw user_message
     (which may be the goal).  For parent turns, user_message is the query.
+
+    Why: A subagent that itself delegated receives the engine's
+    ``[ASYNC DELEGATION COMPLETE ...]`` notice as a user turn. The subagent
+    prefix strip would remove that marker and leave searchable notice text
+    behind, triggering a spurious Lore search.
+    What: Tests the async marker against the RAW text before any leading-[...]
+    stripping; a marked message is returned unstripped so ``_should_search``
+    rejects it. Ordinary ``[SYSTEM]`` / ``[MPM]`` prefixes are still stripped.
+    Test: async marker on platform 'subagent' -> ``_should_search`` is False;
+    '[SYSTEM] do x' on 'subagent' -> 'do x'.
     """
-    text = kw.get("user_message") or ""
+    raw = kw.get("user_message") or ""
+    text = raw if isinstance(raw, str) else ""
     platform = (kw.get("platform") or "").lower()
 
     # For subagent/leaf turns, also check if the agent field carries a goal.
-    if platform in ("subagent", "leaf"):
+    if platform in ("subagent", "leaf") and not text.strip().startswith(_ASYNC_MARKER_PREFIX):
         # The user_message IS the goal for subagent turns.
         # Clean up any prefix markers.
         text = re.sub(r"^\[.+?\]\s*", "", text)  # strip [SYSTEM] / [MPM] prefixes
 
-    return text.strip() if isinstance(text, str) else ""
+    return text.strip()
 
 
 # ── Context formatting ───────────────────────────────────────────────────────

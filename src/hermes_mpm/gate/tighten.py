@@ -58,23 +58,40 @@ def _append_to_fields(target: dict, constraints) -> bool:
     return True
 
 
-def apply_constraints(base_args: dict, constraints) -> dict:
+def apply_constraints(
+    base_args: dict, constraints, per_task: list[list[str]] | None = None
+) -> dict:
     """Return a copy of delegate_task args with reviewer constraints appended.
 
     Why: B1 — stock v1.1.1 `delegate_task` has no `gate_constraints` parameter,
     so constraints must travel in the only fields the child prompt is built
     from: each task's `context` (fallback `goal`), or the top-level
-    `context`/`goal` for a single-goal call.
-    What: Never mutates `base_args`. Output always passes `validate_tighten`.
+    `context`/`goal` for a single-goal call. In a batch, a constraint the
+    reviewer wrote for one task must not be injected into its siblings, so the
+    batch seam passes ``per_task`` (index-aligned with ``tasks``).
+    What: Never mutates `base_args`. A non-empty ``tasks`` list is a batch:
+    with ``per_task`` of matching length each task gets only its own entry (an
+    empty entry leaves the task untouched), otherwise the flat ``constraints``
+    go to every task. An empty ``tasks`` list (the legacy ``{"tasks": [],
+    "goal": ...}`` shape, which the reviewer sees as a single-goal call) and a
+    missing list both fall through to the top-level `context`/`goal`. Output
+    always passes `validate_tighten`.
     Test: tasks=[...] -> every task carries the block; single goal -> top-level
-    context grows; result validates as an append-only tightening.
+    context grows; tasks=[] + goal -> top-level context grows; per_task -> each
+    task carries only its own constraint and an empty entry leaves the task
+    untouched; result validates as an append-only tightening.
     """
     base_args = base_args or {}
     constraints = list(constraints or [])
     tightened = dict(base_args)
     tasks = tightened.get("tasks")
-    if isinstance(tasks, list):
+    if isinstance(tasks, list) and tasks:
         tightened["tasks"] = [dict(t) if isinstance(t, dict) else t for t in tasks]
+        if per_task is not None and len(per_task) == len(tasks):
+            for t, own in zip(tightened["tasks"], per_task, strict=True):
+                if isinstance(t, dict) and own:
+                    _append_to_fields(t, list(own))
+            return tightened
         for t in tightened["tasks"]:
             if isinstance(t, dict):
                 _append_to_fields(t, constraints)

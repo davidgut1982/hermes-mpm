@@ -107,6 +107,43 @@ class TestShouldSearch:
         )
 
 
+class TestExtractQuery:
+    def test_async_marker_on_subagent_is_not_stripped(self):
+        # The engine's async-completion notice arrives as a user turn on a
+        # subagent platform. The leading-[...] strip must not remove the
+        # marker, otherwise the remaining notice text would trigger a search.
+        raw = (
+            "[ASYNC DELEGATION COMPLETE — deleg_abc123]\n"
+            "Status: completed\nResult: rotated the auth keys on the staging host"
+        )
+        for platform in ("subagent", "leaf"):
+            query = lore_gate._extract_query(user_message=raw, platform=platform)
+            assert query.startswith(lore_gate._ASYNC_MARKER_PREFIX), (
+                "the async marker must survive the subagent prefix strip"
+            )
+            assert not lore_gate._should_search(
+                query, platform, min_length=12, skip_platforms=frozenset()
+            )
+
+    def test_ordinary_prefix_still_stripped_for_subagent(self):
+        assert lore_gate._extract_query(
+            user_message="[SYSTEM] investigate the failing routing hook",
+            platform="subagent",
+        ) == "investigate the failing routing hook"
+        assert lore_gate._extract_query(
+            user_message="[MPM] compare the retry policies", platform="leaf"
+        ) == "compare the retry policies"
+
+    def test_parent_platform_text_left_as_is(self):
+        assert lore_gate._extract_query(
+            user_message="[SYSTEM] investigate the failing routing hook", platform="cli"
+        ) == "[SYSTEM] investigate the failing routing hook"
+
+    def test_non_string_message_is_empty(self):
+        assert lore_gate._extract_query(user_message=None, platform="subagent") == ""
+        assert lore_gate._extract_query(user_message=[{"type": "text"}], platform="subagent") == ""
+
+
 # ── Parser tests ────────────────────────────────────────────────────────────
 
 
@@ -362,6 +399,17 @@ class TestLoreGateHandler:
         handler = lore_gate.make_lore_gate_handler({})
         assert handler(user_message="yes", platform="telegram") is None
         assert handler(user_message="/new", platform="telegram") is None
+
+    @patch("hermes_mpm.lore_gate._run_lore_search")
+    def test_async_marker_on_subagent_never_searches(self, mock_search):
+        raw = (
+            "[ASYNC DELEGATION COMPLETE — deleg_abc123]\n"
+            "Status: completed\nResult: rotated the auth keys on the staging host"
+        )
+        handler = lore_gate.make_lore_gate_handler({})
+        assert handler(user_message=raw, platform="subagent") is None
+        assert handler(user_message=raw, platform="leaf") is None
+        mock_search.assert_not_called()
 
     @patch("hermes_mpm.lore_gate._run_lore_search")
     def test_empty_skip_platforms_fires_on_cli(self, mock_search):

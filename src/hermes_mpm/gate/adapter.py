@@ -64,7 +64,9 @@ class ReviewGateAdapter:
 
         verdict = self._get_or_review(tool_call_id, tool_name, args)
         if verdict.decision == "tighten" and verdict.added_constraints:
-            tightened = self._apply_constraints(args, verdict.added_constraints)
+            tightened = self._apply_constraints(
+                args, verdict.added_constraints, verdict.per_task_constraints
+            )
             ok, _reason = validate_tighten(args, tightened)
             if ok:
                 return {"args": tightened}
@@ -169,8 +171,19 @@ class ReviewGateAdapter:
             return parse_verdict(None, error=str(exc))
 
     def _review_batch(self, tasks: list, shared: dict) -> Verdict:
-        """Review each task independently; any block -> whole call blocks."""
+        """Review each task independently; any block -> whole call blocks.
+
+        Why: A constraint written for one task must not reach its siblings, so
+        the TIGHTEN verdict keeps each task's constraints index-aligned in
+        ``per_task_constraints`` while ``added_constraints`` stays flat for the
+        audit.
+        What: per_task_constraints[i] is task i's own added constraints (empty
+        for an allow/block task).
+        Test: two tasks with different reviewer constraints -> each dispatched
+        task carries only its own; an allowed task is left untouched.
+        """
         all_constraints: list[str] = []
+        per_task: list[list[str]] = []
         block_reasons: list[str] = []
         saw_tighten = False
 
@@ -178,6 +191,8 @@ class ReviewGateAdapter:
             task_args = task if isinstance(task, dict) else {"goal": str(task)}
             task_args = {**shared, **task_args}
             v = self._review_one(task_args)
+            own = list(v.added_constraints) if v.decision == "tighten" else []
+            per_task.append(own)
             if v.decision == "block":
                 block_reasons.append(v.reason)
             elif v.decision == "tighten":
@@ -191,24 +206,30 @@ class ReviewGateAdapter:
                 decision="tighten",
                 added_constraints=all_constraints,
                 reason="reviewer added constraints (batch)",
+                per_task_constraints=per_task,
             )
         return Verdict(decision="allow", added_constraints=[], reason="")
 
     # ── helpers ─────────────────────────────────────────────────────────────
 
     @staticmethod
-    def _apply_constraints(args: dict, constraints: list[str]) -> dict:
+    def _apply_constraints(
+        args: dict, constraints: list[str], per_task: list[list[str]] | None = None
+    ) -> dict:
         """Append reviewer constraints to a copy of args (never mutate in place).
 
         Why: B1 — stock v1.1.1 ``delegate_task`` has no ``gate_constraints``
         parameter, so the old top-level key never reached the child. Constraints
         now travel inside each task's ``context`` (fallback ``goal``), which is
-        what the child prompt is built from.
+        what the child prompt is built from. For a batch, ``per_task`` keeps
+        each task's constraints with that task instead of broadcasting the
+        whole batch to every child.
         What: Delegates to :func:`hermes_mpm.gate.tighten.apply_constraints`.
         Test: test_gate.py middleware tighten tests assert the block lands in
-        the dispatched task's context.
+        the dispatched task's context, and the batch test asserts each task
+        carries only its own constraint.
         """
-        return apply_constraints(args, constraints)
+        return apply_constraints(args, constraints, per_task=per_task)
 
     def _record(
         self, tool_call_id, tool_name: str, args: dict, blast: str, verdict: Verdict

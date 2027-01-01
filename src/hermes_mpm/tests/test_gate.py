@@ -310,6 +310,65 @@ def test_apply_constraints_single_goal_call():
     assert ok
 
 
+def test_apply_constraints_empty_tasks_list_is_single_goal_call():
+    """B1: the legacy {"tasks": [], "goal": ...} shape is reviewed as a single-goal
+    call (adapter._review uses `isinstance(tasks, list) and tasks`), so its block
+    must land in the top-level context/goal instead of being dropped by a
+    zero-iteration batch loop."""
+    base = {"tasks": [], "goal": "rotate the auth keys", "context": "staging"}
+    out = tighten_mod.apply_constraints(base, ["staging only"])
+    assert out["tasks"] == []
+    assert out["context"].startswith("staging")
+    assert "- staging only" in out["context"]
+    assert base["context"] == "staging", "base args must not be mutated"
+    ok, reason = tighten_mod.validate_tighten(base, out)
+    assert ok, f"legacy empty-tasks shape must validate: {reason}"
+
+    # No top-level context -> goal carries the block.
+    base2 = {"tasks": [], "goal": "rotate the auth keys"}
+    out2 = tighten_mod.apply_constraints(base2, ["staging only"])
+    assert out2["goal"].startswith("rotate the auth keys")
+    assert "- staging only" in out2["goal"]
+    ok, reason = tighten_mod.validate_tighten(base2, out2)
+    assert ok, reason
+
+
+def test_apply_constraints_per_task_keeps_constraints_with_their_own_task():
+    """B1 (batch seam): with per_task aligned to tasks, each task receives only
+    its own constraint; an empty per-task entry leaves that task untouched; a
+    length mismatch falls back to the flat behaviour."""
+    base = {
+        "tasks": [
+            {"profile": "engineer", "goal": "rotate keys", "context": "staging"},
+            {"profile": "search", "goal": "research rotation practice", "context": "read-only"},
+            {"profile": "ops", "goal": "restart api", "context": "canary"},
+        ]
+    }
+    flat = ["do not modify files", "cite sources"]
+    per_task = [["do not modify files"], ["cite sources"], []]
+    out = tighten_mod.apply_constraints(base, flat, per_task=per_task)
+    assert "- do not modify files" in out["tasks"][0]["context"]
+    assert "cite sources" not in out["tasks"][0]["context"]
+    assert "- cite sources" in out["tasks"][1]["context"]
+    assert "do not modify files" not in out["tasks"][1]["context"]
+    assert out["tasks"][2] == base["tasks"][2], "empty per-task entry must leave the task untouched"
+    assert out["tasks"][2] == {"profile": "ops", "goal": "restart api", "context": "canary"}
+    assert base["tasks"][0]["context"] == "staging", "base args must not be mutated"
+    ok, reason = tighten_mod.validate_tighten(base, out)
+    assert ok, f"per-task tightening must validate: {reason}"
+
+    # Length mismatch -> flat behaviour (every task gets the whole list).
+    mismatch = tighten_mod.apply_constraints(base, flat, per_task=[["only one"]])
+    for t in mismatch["tasks"]:
+        assert "- do not modify files" in t["context"] and "- cite sources" in t["context"]
+    ok, reason = tighten_mod.validate_tighten(base, mismatch)
+    assert ok, reason
+
+    # per_task=None keeps the flat behaviour for a single task / single goal.
+    single = tighten_mod.apply_constraints({"tasks": [base["tasks"][0]]}, ["read-only"])
+    assert "- read-only" in single["tasks"][0]["context"]
+
+
 def test_tighten_tasks_list_of_dicts_elementwise():
     """B1: Rule 3 compares task dicts element-wise — grown context valid, removed key invalid.
 
@@ -366,6 +425,71 @@ def test_middleware_tighten_puts_constraint_in_dispatched_task(tmp_path):
     ctx = result["args"]["tasks"][0]["context"]
     assert ctx.startswith("staging") and "- limit scope to staging only" in ctx
     assert "gate_constraints" not in result["args"]
+    ok, reason = tighten_mod.validate_tighten(args, result["args"])
+    assert ok, reason
+
+
+def test_middleware_batch_tighten_keeps_constraints_per_task(tmp_path):
+    """B1 (engine seam, batch): the reviewer returns different constraints for
+    different tasks; each dispatched task must carry only its own constraint, an
+    allowed task is left untouched, the audit still records the flat list, and
+    the rewrite passes the append-only proof."""
+    adapter = _make_adapter(tmp_path)
+    args = {
+        "tasks": [
+            {"profile": "engineer", "goal": "rotate the auth keys", "context": "staging"},
+            {"profile": "search", "goal": "research rotation practice", "context": "read-only"},
+            {"profile": "ops", "goal": "restart api", "context": "canary"},
+        ]
+    }
+
+    def _fake_reviewer(prompt, config):
+        if "rotate the auth keys" in prompt:
+            return "TIGHTEN: do not modify files"
+        if "research rotation practice" in prompt:
+            return "TIGHTEN: cite sources"
+        return "ALLOW"
+
+    with patch("hermes_mpm.gate.adapter.call_reviewer", side_effect=_fake_reviewer) as mock_call:
+        result = adapter.middleware_callback("delegate_task", args, tool_call_id="mw-batch-tighten")
+    assert mock_call.call_count == 3
+    assert isinstance(result, dict) and "args" in result, (
+        f"batch tighten must rewrite args; got {result!r}"
+    )
+    tasks = result["args"]["tasks"]
+    assert "- do not modify files" in tasks[0]["context"]
+    assert "cite sources" not in tasks[0]["context"]
+    assert "- cite sources" in tasks[1]["context"]
+    assert "do not modify files" not in tasks[1]["context"]
+    assert tasks[2] == args["tasks"][2], "an allowed task must be dispatched untouched"
+    assert "gate_constraints" not in result["args"]
+    ok, reason = tighten_mod.validate_tighten(args, result["args"])
+    assert ok, reason
+
+    audit_lines = (tmp_path / "audit.jsonl").read_text().splitlines()
+    records = [json.loads(line) for line in audit_lines if line.strip()]
+    tighten_records = [r for r in records if r.get("tool_call_id") == "mw-batch-tighten"]
+    assert len(tighten_records) == 1
+    assert tighten_records[0]["decision"] == "tighten"
+    assert tighten_records[0]["constraints"] == ["do not modify files", "cite sources"]
+
+
+def test_middleware_tighten_legacy_empty_tasks_lands_in_top_level_context(tmp_path):
+    """B1 (engine seam): the legacy {"tasks": [], "goal": ...} shape is reviewed
+    as a single-goal call, so a TIGHTEN verdict must land in the top-level
+    context rather than being silently dropped."""
+    adapter = _make_adapter(tmp_path)
+    args = {"tasks": [], "goal": "rotate the auth keys", "context": "staging"}
+    with patch(
+        "hermes_mpm.gate.adapter.call_reviewer", return_value="TIGHTEN: staging only"
+    ):
+        result = adapter.middleware_callback("delegate_task", args, tool_call_id="mw-legacy")
+    assert isinstance(result, dict) and "args" in result, (
+        f"legacy empty-tasks tighten must rewrite args; got {result!r}"
+    )
+    assert result["args"]["tasks"] == []
+    assert result["args"]["context"].startswith("staging")
+    assert "- staging only" in result["args"]["context"]
     ok, reason = tighten_mod.validate_tighten(args, result["args"])
     assert ok, reason
 
