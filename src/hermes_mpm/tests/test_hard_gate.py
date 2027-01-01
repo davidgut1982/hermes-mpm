@@ -13,6 +13,7 @@ All network/subprocess calls are mocked — zero real no-mistakes invocations.
 from __future__ import annotations
 
 import json
+import subprocess
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -21,6 +22,7 @@ from hermes_mpm.hard_gate import (
     _check_no_mistakes_available,
     _check_repo_initialized,
     _parse_toon_status,
+    _repo_lock,
     run_hard_gate,
 )
 from hermes_mpm.pipeline import (
@@ -154,6 +156,32 @@ outcome: checks-passed"""
             assert result.outcome == outcome
             assert result.run_id == "r3" and result.head == "c0ffee12"
             assert result.steps == {"review": "completed", "test": "completed"}
+
+    def test_parse_ignores_table_following_steps(self):
+        """A table following steps[] (e.g. active_steps[]) must not overwrite step statuses."""
+        toon = """run:
+  id: "01KXA4GATV5ZT67K3Y20D3HQAR"
+  head: b1b6c364
+  status: completed
+  steps[9]{step,status,findings,duration_ms}:
+    intent,completed,0,3
+    review,completed,0,44290
+    test,completed,0,98657
+    document,completed,0,77798
+    lint,completed,0,8
+    push,completed,0,54
+    pr,skipped,0,3
+    ci,skipped,0,3
+  active_steps[1]{step,active_for,last_activity}:
+    review,312,just now
+outcome: passed"""
+
+        result = _parse_toon_status(toon)
+
+        assert result.passed is True
+        assert result.steps["review"] == "completed"
+        assert result.steps["test"] == "completed"
+        assert len(result.steps) == 8
 
 
 # ---------------------------------------------------------------------------
@@ -774,3 +802,63 @@ outcome: passed
         assert result.run_id == "01MBNOSTEPS1"
         for step in ("review", "test", "document", "lint"):
             assert f"{step}=missing" in result.details
+
+    @patch("hermes_mpm.hard_gate._current_head", return_value="fd0b8579")
+    @patch("hermes_mpm.hard_gate._check_repo_initialized", return_value=True)
+    @patch("hermes_mpm.hard_gate._check_no_mistakes_available", return_value=(True, "v1.35"))
+    def test_client_timeout_attaches_to_still_running_run(self, _avail, _init, _head):
+        """axi run is only a blocking client: a timeout while the daemon keeps
+        running is the run's state, not a gate failure."""
+        status_outputs = iter([_run_mock(stdout=""), _run_mock(stdout=_RUNNING_STATUS)])
+        cmds: list[list[str]] = []
+
+        def fake_run(cmd, **_kw):
+            cmds.append(cmd)
+            if "status" in cmd:
+                return next(status_outputs)
+            raise subprocess.TimeoutExpired(cmd, 600)
+
+        with patch("hermes_mpm.hard_gate.subprocess.run", side_effect=fake_run):
+            result = run_hard_gate(repo_path="/tmp/repo", intent="x")
+
+        assert result.passed is False and result.outcome == "running"
+        assert result.run_id == "01MBRUNNING01"
+        assert "timed out" not in result.details
+        assert [c[2] for c in cmds] == ["status", "run", "status"]
+
+    @patch("hermes_mpm.hard_gate._current_head", return_value="fd0b8579")
+    @patch("hermes_mpm.hard_gate._check_repo_initialized", return_value=True)
+    @patch("hermes_mpm.hard_gate._check_no_mistakes_available", return_value=(True, "v1.35"))
+    def test_client_timeout_without_visible_run_is_an_error(self, _avail, _init, _head):
+        """Nothing to attach to after the timeout -> the timeout itself is reported."""
+
+        def fake_run(cmd, **_kw):
+            if "status" in cmd:
+                return _run_mock(stdout="")
+            raise subprocess.TimeoutExpired(cmd, 600)
+
+        with patch("hermes_mpm.hard_gate.subprocess.run", side_effect=fake_run):
+            result = run_hard_gate(repo_path="/tmp/repo", intent="x")
+
+        assert result.passed is False and result.outcome == "error"
+        assert "timed out after 600s" in result.details
+
+    @patch("hermes_mpm.hard_gate._current_head", return_value="fd0b8579")
+    @patch("hermes_mpm.hard_gate._check_repo_initialized", return_value=True)
+    @patch("hermes_mpm.hard_gate._check_no_mistakes_available", return_value=(True, "v1.35"))
+    def test_lock_timeout_attaches_to_still_running_run(self, _avail, _init, _head):
+        """A concurrent gate call holding the repo lock is not a failure either:
+        its run, when visible for this HEAD, is reported."""
+        lock = _repo_lock("/tmp/repo")
+        lock.acquire()
+        try:
+            with patch(
+                "hermes_mpm.hard_gate.subprocess.run",
+                return_value=_run_mock(stdout=_RUNNING_STATUS),
+            ):
+                result = run_hard_gate(repo_path="/tmp/repo", intent="x", timeout=0)
+        finally:
+            lock.release()
+
+        assert result.passed is False and result.outcome == "running"
+        assert result.run_id == "01MBRUNNING01"

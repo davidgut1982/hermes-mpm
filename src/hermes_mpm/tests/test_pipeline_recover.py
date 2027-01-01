@@ -490,6 +490,38 @@ class TestInitGuard:
         assert "t-nolayer" not in _pipelines
         assert "change_layer" in INIT_SCHEMA["parameters"]["required"]
 
+    def test_init_refuses_unknown_change_layer(self):
+        """The registry dispatches args without schema validation: 'Code' would fail
+        every `== "code"` check and silently yield a pipeline with no hard gate."""
+        out = json.loads(
+            handle_init({"task_id": "t-case", "description": "x", "change_layer": "Code"})
+        )
+
+        assert out["success"] is False
+        assert "change_layer must be one of code, config, prompt, skill" in out["error"]
+        assert "got 'Code'" in out["error"]
+        assert "t-case" not in _pipelines
+
+        out = json.loads(
+            handle_init(
+                {
+                    "task_id": "t-exact",
+                    "description": "x",
+                    "change_layer": "code",
+                    "repo_path": "/tmp/repo",
+                }
+            )
+        )
+
+        assert out["success"] is True
+        assert _pipelines["t-exact"]["change_layer"] == "code"
+        assert INIT_SCHEMA["parameters"]["properties"]["change_layer"]["enum"] == [
+            "code",
+            "config",
+            "prompt",
+            "skill",
+        ]
+
     def test_init_refuses_qa_in_skip_phases_for_code_layer(self):
         out = json.loads(
             handle_init(

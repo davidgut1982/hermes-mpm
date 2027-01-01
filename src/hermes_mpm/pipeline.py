@@ -35,6 +35,8 @@ PHASES = [
     "documentation",
 ]
 
+CHANGE_LAYERS = ("code", "config", "prompt", "skill")
+
 # In-memory pipeline state: {task_id: {phase, status, evidence, ...}}
 _pipelines: Dict[str, Dict[str, Any]] = {}
 _pipelines_lock = threading.Lock()
@@ -97,7 +99,7 @@ INIT_SCHEMA: Dict[str, Any] = {
             },
             "change_layer": {
                 "type": "string",
-                "enum": ["code", "config", "prompt", "skill"],
+                "enum": list(CHANGE_LAYERS),
                 "description": (
                     "Required. The layer being modified. 'code' triggers no-mistakes hard "
                     "gate enforcement at the qa phase. Other layers use self-reported evidence."
@@ -379,6 +381,18 @@ def handle_init(args: Dict[str, Any], **_ctx: Any) -> str:
                 "error": (
                     "change_layer is required: declare code, config, prompt or skill — "
                     "the qa hard gate only fires for code"
+                ),
+            }
+        )
+
+    if change_layer not in CHANGE_LAYERS:
+        return json.dumps(
+            {
+                "success": False,
+                "task_id": task_id,
+                "error": (
+                    f"change_layer must be one of {', '.join(CHANGE_LAYERS)} — "
+                    f"got '{change_layer}'"
                 ),
             }
         )

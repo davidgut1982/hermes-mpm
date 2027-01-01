@@ -52,6 +52,8 @@ _NOISE_LINE = re.compile(
 )
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
+_TOON_TABLE_HEADER = re.compile(r"^\w+\[\d*\]\{[^}]*\}:$")
+
 
 def _repo_lock(repo_path: str) -> threading.Lock:
     """Return a process-wide lock for a given repo path."""
@@ -167,7 +169,7 @@ def _parse_toon_status(output: str) -> GateResult:
         if in_steps:
             if not line.startswith(" ") and not line.startswith("\t"):
                 in_steps = False
-            elif stripped == "":
+            elif stripped == "" or _TOON_TABLE_HEADER.match(stripped):
                 in_steps = False
             else:
                 parts = stripped.split(",")
@@ -338,6 +340,15 @@ def run_hard_gate(
     # 3. Serialize per-repo
     lock = _repo_lock(repo_path)
     if not lock.acquire(timeout=timeout):
+        existing = _existing_run_status(repo_path)
+        if existing is not None and existing.outcome in ("running", "passed"):
+            logger.info(
+                "hard_gate: repo lock for %s timed out but run %s is %s — attaching",
+                repo_path,
+                existing.run_id,
+                existing.outcome,
+            )
+            return existing
         return GateResult(
             passed=False,
             outcome="error",
@@ -432,6 +443,16 @@ def run_hard_gate(
         return gate_result
 
     except subprocess.TimeoutExpired:
+        existing = _existing_run_status(repo_path)
+        if existing is not None and existing.outcome in ("running", "passed"):
+            logger.info(
+                "hard_gate: client timed out after %ss but run %s for %s is %s — attaching",
+                timeout,
+                existing.run_id,
+                repo_path,
+                existing.outcome,
+            )
+            return existing
         return GateResult(
             passed=False,
             outcome="error",
