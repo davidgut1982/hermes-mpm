@@ -6,6 +6,10 @@ qa hard gate. Now: skip at `qa` for a code-layer pipeline invokes the gate; if i
 passes the phase is marked *done* (verified), otherwise the call is refused.
 Earlier phases and non-code layers keep the old behaviour (guidance only).
 
+The gate runs outside the in-memory lock, so the phase it gated is re-validated
+before anything is applied: a concurrent call that moved or completed the phase
+makes the recover a no-op (refused or "already done"), never a double advance.
+
 All no-mistakes calls are mocked — zero real invocations.
 """
 
@@ -33,6 +37,18 @@ def _at_phase(task_id: str, phase: str) -> None:
     _pipelines[task_id]["phases"][phase]["status"] = "active"
 
 
+def _init_code(task_id: str, phase: str) -> None:
+    handle_init(
+        {
+            "task_id": task_id,
+            "description": "code change",
+            "change_layer": "code",
+            "repo_path": "/tmp/repo",
+        }
+    )
+    _at_phase(task_id, phase)
+
+
 def _gate(passed: bool) -> dict:
     return {
         "passed": passed,
@@ -43,19 +59,15 @@ def _gate(passed: bool) -> dict:
     }
 
 
+def _gate_evidence(qa: dict) -> list:
+    return [e for e in qa["evidence"] if e.get("hard_gate")]
+
+
 class TestRecoverSkipGuard:
     @patch("hermes_mpm.pipeline._enforce_hard_gate", return_value=_gate(False))
     def test_skip_qa_refused_for_code_layer_when_gate_fails(self, mock_gate):
         """B2: the bypass is closed — phase stays at qa, nothing is skipped, bypassed=False."""
-        handle_init(
-            {
-                "task_id": "t-code",
-                "description": "code change",
-                "change_layer": "code",
-                "repo_path": "/tmp/repo",
-            }
-        )
-        _at_phase("t-code", "qa")
+        _init_code("t-code", "qa")
 
         out = json.loads(handle_recover({"task_id": "t-code", "strategy": "skip"}))
 
@@ -70,15 +82,7 @@ class TestRecoverSkipGuard:
     @patch("hermes_mpm.pipeline._enforce_hard_gate", return_value=_gate(True))
     def test_skip_qa_with_passing_gate_marks_phase_done_not_skipped(self, mock_gate):
         """When the gate passes for this HEAD, qa becomes done (verified) with gate evidence."""
-        handle_init(
-            {
-                "task_id": "t-code",
-                "description": "code change",
-                "change_layer": "code",
-                "repo_path": "/tmp/repo",
-            }
-        )
-        _at_phase("t-code", "qa")
+        _init_code("t-code", "qa")
 
         out = json.loads(handle_recover({"task_id": "t-code", "strategy": "skip"}))
 
@@ -86,21 +90,13 @@ class TestRecoverSkipGuard:
         assert "done (not skipped)" in out["message"]
         qa = _pipelines["t-code"]["phases"]["qa"]
         assert qa["status"] == "done"
-        assert any(e.get("hard_gate") and e["status"] == "pass" for e in qa["evidence"])
+        assert len(_gate_evidence(qa)) == 1 and _gate_evidence(qa)[0]["value"] == "gate says pass"
         assert _pipelines["t-code"]["current_phase"] == "documentation"
 
     @patch("hermes_mpm.pipeline._enforce_hard_gate")
     def test_skip_earlier_phase_for_code_layer_does_not_invoke_gate(self, mock_gate):
         """Phases before qa are guidance: skipping them never touches the hard gate."""
-        handle_init(
-            {
-                "task_id": "t-code",
-                "description": "code change",
-                "change_layer": "code",
-                "repo_path": "/tmp/repo",
-            }
-        )
-        _at_phase("t-code", "code-critic")
+        _init_code("t-code", "code-critic")
 
         out = json.loads(handle_recover({"task_id": "t-code", "strategy": "skip"}))
 
@@ -122,29 +118,25 @@ class TestRecoverSkipGuard:
         assert _pipelines["t-cfg"]["phases"]["qa"]["status"] == "skipped"
 
     @patch("hermes_mpm.pipeline._enforce_hard_gate", return_value=None)
-    def test_skip_qa_code_layer_without_repo_falls_through_to_skip(self, mock_gate):
-        """No repo_path -> gate returns None (not invoked for real) -> plain skip, as before."""
-        handle_init(
-            {"task_id": "t-norepo", "description": "code, no repo", "change_layer": "code"}
-        )
-        _at_phase("t-norepo", "qa")
+    def test_skip_qa_code_layer_without_repo_is_refused(self, mock_gate):
+        """No repo_path -> the gate cannot run -> skip is refused, never silently honoured."""
+        _init_code("t-norepo", "qa")
+        _pipelines["t-norepo"]["repo_path"] = ""
 
         out = json.loads(handle_recover({"task_id": "t-norepo", "strategy": "skip"}))
 
-        assert out["success"] is True
-        assert _pipelines["t-norepo"]["phases"]["qa"]["status"] == "skipped"
+        assert out["success"] is False
+        assert out["bypassed"] is False
+        assert "Cannot skip 'qa'" in out["error"] and "retry" in out["error"]
+        assert out["hard_gate"] is None
+        mock_gate.assert_called_once()
+        assert _pipelines["t-norepo"]["current_phase"] == "qa"
+        assert _pipelines["t-norepo"]["phases"]["qa"]["status"] == "active"
+        assert _pipelines["t-norepo"]["phases"]["documentation"]["status"] == "pending"
 
     def test_retry_and_escalate_unchanged(self):
         """retry clears evidence; escalate blocks — neither consults the gate."""
-        handle_init(
-            {
-                "task_id": "t-r",
-                "description": "code",
-                "change_layer": "code",
-                "repo_path": "/tmp/repo",
-            }
-        )
-        _at_phase("t-r", "qa")
+        _init_code("t-r", "qa")
         _pipelines["t-r"]["phases"]["qa"]["evidence"].append({"status": "fail"})
 
         out = json.loads(handle_recover({"task_id": "t-r", "strategy": "retry"}))
@@ -152,3 +144,71 @@ class TestRecoverSkipGuard:
 
         out = json.loads(handle_recover({"task_id": "t-r", "strategy": "escalate"}))
         assert out["success"] is True and _pipelines["t-r"]["status"] == "blocked"
+
+
+class TestRecoverSkipConcurrency:
+    """The gate runs outside the lock; its verdict only applies to the phase it gated."""
+
+    @patch("hermes_mpm.pipeline._enforce_hard_gate")
+    def test_skip_refused_when_phase_moves_while_gate_runs(self, mock_gate):
+        """A concurrent advance while the gate ran -> refused, nothing changes."""
+        _init_code("t-code", "qa")
+
+        def concurrent_advance(_pipeline, _task_id):
+            _pipelines["t-code"]["current_phase"] = "documentation"
+            return _gate(True)
+
+        mock_gate.side_effect = concurrent_advance
+
+        out = json.loads(handle_recover({"task_id": "t-code", "strategy": "skip"}))
+
+        assert out["success"] is False
+        assert "Phase moved from 'qa' to 'documentation'" in out["error"]
+        assert out["hard_gate"]["passed"] is True
+        assert _pipelines["t-code"]["current_phase"] == "documentation"
+        assert _pipelines["t-code"]["phases"]["documentation"]["status"] == "pending"
+        assert _pipelines["t-code"]["phases"]["qa"]["status"] == "active"
+        assert _pipelines["t-code"]["phases"]["qa"]["evidence"] == []
+
+    @patch("hermes_mpm.pipeline._enforce_hard_gate")
+    def test_skip_is_noop_when_phase_completed_while_gate_runs(self, mock_gate):
+        """A concurrent verify already marked qa done -> 'already done', no duplicate evidence."""
+        _init_code("t-code", "qa")
+
+        def concurrent_verify(_pipeline, _task_id):
+            qa = _pipelines["t-code"]["phases"]["qa"]
+            qa["status"] = "done"
+            qa["evidence"].append(
+                {
+                    "type": "test-suite",
+                    "key": "no-mistakes-hard-gate",
+                    "value": "gate says pass",
+                    "status": "pass",
+                    "timestamp": 0,
+                    "hard_gate": True,
+                }
+            )
+            return _gate(True)
+
+        mock_gate.side_effect = concurrent_verify
+
+        out = json.loads(handle_recover({"task_id": "t-code", "strategy": "skip"}))
+
+        assert out["success"] is True and "'qa' already done" in out["message"]
+        assert _pipelines["t-code"]["current_phase"] == "qa"
+        assert len(_gate_evidence(_pipelines["t-code"]["phases"]["qa"])) == 1
+        assert _pipelines["t-code"]["phases"]["documentation"]["status"] == "pending"
+
+    @patch("hermes_mpm.pipeline._enforce_hard_gate")
+    def test_skip_already_done_phase_is_not_downgraded(self, mock_gate):
+        """Non-gated path: an already-completed phase is not re-skipped or advanced."""
+        handle_init({"task_id": "t-cfg", "description": "config", "change_layer": "config"})
+        _at_phase("t-cfg", "qa")
+        _pipelines["t-cfg"]["phases"]["qa"]["status"] = "done"
+
+        out = json.loads(handle_recover({"task_id": "t-cfg", "strategy": "skip"}))
+
+        assert out["success"] is True and "'qa' already done" in out["message"]
+        mock_gate.assert_not_called()
+        assert _pipelines["t-cfg"]["phases"]["qa"]["status"] == "done"
+        assert _pipelines["t-cfg"]["current_phase"] == "qa"

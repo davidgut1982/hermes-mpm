@@ -298,6 +298,18 @@ def _enforce_hard_gate(pipeline: Dict[str, Any], task_id: str) -> Dict[str, Any]
     return result.to_dict()
 
 
+def _hard_gate_evidence(gate_result: Dict[str, Any]) -> Dict[str, Any]:
+    """Evidence entry recorded when the no-mistakes hard gate passes."""
+    return {
+        "type": "test-suite",
+        "key": "no-mistakes-hard-gate",
+        "value": gate_result["details"],
+        "status": "pass",
+        "timestamp": time.time(),
+        "hard_gate": True,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Tool handlers
 # ---------------------------------------------------------------------------
@@ -308,6 +320,20 @@ def handle_init(args: Dict[str, Any], **_ctx: Any) -> str:
     task_id = args["task_id"]
     description = args.get("description", "")
     skip_phases = args.get("skip_phases", [])
+    change_layer = args.get("change_layer", "")
+    repo_path = args.get("repo_path", "")
+
+    if change_layer == "code" and not repo_path:
+        return json.dumps(
+            {
+                "success": False,
+                "task_id": task_id,
+                "error": (
+                    "change_layer=code requires repo_path "
+                    "(the no-mistakes hard gate needs a repository)"
+                ),
+            }
+        )
 
     with _pipelines_lock:
         _pipelines[task_id] = {
@@ -316,8 +342,8 @@ def handle_init(args: Dict[str, Any], **_ctx: Any) -> str:
             "current_phase": "research",
             "phases": {p: {"status": "pending", "evidence": []} for p in PHASES},
             "skip_phases": skip_phases,
-            "change_layer": args.get("change_layer", ""),
-            "repo_path": args.get("repo_path", ""),
+            "change_layer": change_layer,
+            "repo_path": repo_path,
             "created_at": time.time(),
             "updated_at": time.time(),
             "status": "active",
@@ -462,9 +488,7 @@ def handle_verify_gate(args: Dict[str, Any], **_ctx: Any) -> str:
         if phase not in pipeline["phases"]:
             return json.dumps({"success": False, "error": f"Unknown phase '{phase}'."})
 
-        phase_data = pipeline["phases"][phase]
-
-        if phase_data["status"] == "skipped":
+        if pipeline["phases"][phase]["status"] == "skipped":
             return json.dumps(
                 {
                     "success": True,
@@ -475,6 +499,24 @@ def handle_verify_gate(args: Dict[str, Any], **_ctx: Any) -> str:
                     "evidence_count": 0,
                 }
             )
+        needs_hard_gate = phase == "qa" and pipeline.get("change_layer") == "code"
+
+    # ── HARD GATE ENFORCEMENT (Option B) ────────────────────────────
+    # For CODE-layer changes at the qa phase, the gate shells out to
+    # no-mistakes as a real executor. The LLM cannot bypass this — the
+    # code independently verifies that tests/lint/review actually pass.
+    # This is the difference between Option A (guidance) and Option B
+    # (enforcement): the gate call lives in the code, not in the LLM's
+    # discretion. It runs outside the in-memory lock (slow, external) so a
+    # concurrent status/recover call is not blocked behind it.
+    gate_result = _enforce_hard_gate(pipeline, task_id) if needs_hard_gate else None
+
+    with _pipelines_lock:
+        pipeline = _pipelines.get(task_id)
+        if not pipeline:
+            return json.dumps({"success": False, "error": f"Pipeline {task_id} not found."})
+
+        phase_data = pipeline["phases"][phase]
 
         # Evidence is required: at least one evidence with status="pass"
         evidence = phase_data.get("evidence", [])
@@ -484,60 +526,57 @@ def handle_verify_gate(args: Dict[str, Any], **_ctx: Any) -> str:
 
         all_pass = len(evidence) > 0 and len(failed_items) == 0 and len(pending) == 0
 
-        # ── HARD GATE ENFORCEMENT (Option B) ────────────────────────────
-        # For CODE-layer changes at the qa phase, the gate shells out to
-        # no-mistakes as a real executor. The LLM cannot bypass this — the
-        # code independently verifies that tests/lint/review actually pass.
-        # This is the difference between Option A (guidance) and Option B
-        # (enforcement): the gate call lives in the code, not in the LLM's
-        # discretion.
-        if phase == "qa" and pipeline.get("change_layer") == "code":
-            gate_result = _enforce_hard_gate(pipeline, task_id)
-            if gate_result is not None:
-                if not gate_result["passed"]:
-                    # Hard gate FAILED — refuse the transition regardless of
-                    # self-reported evidence. This is non-bypassable.
-                    return json.dumps(
-                        {
-                            "success": True,
-                            "task_id": task_id,
-                            "phase": phase,
-                            "passed": False,
-                            "hard_gate": gate_result,
-                            "message": f"HARD GATE FAILED — no-mistakes enforcement "
-                            f"refuses transition. {gate_result['details']}",
-                            "evidence_count": len(evidence),
-                            "bypassed": False,
-                        }
-                    )
-                # Hard gate PASSED — record it as evidence and allow transition
-                evidence.append(
-                    {
-                        "type": "test-suite",
-                        "key": "no-mistakes-hard-gate",
-                        "value": gate_result["details"],
-                        "status": "pass",
-                        "timestamp": time.time(),
-                        "hard_gate": True,
-                    }
-                )
-                all_pass = True  # hard gate overrides self-reported checks
-
-                if all_pass:
-                    phase_data["status"] = "done"
-
+        if gate_result is not None:
+            if gate_result["outcome"] == "running":
+                # A run is already active for this HEAD — not a failure. The
+                # caller must re-verify later, never start a second run.
                 return json.dumps(
                     {
                         "success": True,
                         "task_id": task_id,
                         "phase": phase,
-                        "passed": True,
+                        "passed": False,
+                        "in_progress": True,
                         "hard_gate": gate_result,
-                        "message": f"HARD GATE PASSED — no-mistakes enforcement "
-                        f"confirmed. {gate_result.get('details', '')[:200]}",
+                        "message": f"HARD GATE IN PROGRESS — {gate_result['details']}",
                         "evidence_count": len(evidence),
+                        "bypassed": False,
                     }
                 )
+            if not gate_result["passed"]:
+                # Hard gate FAILED — refuse the transition regardless of
+                # self-reported evidence. This is non-bypassable.
+                return json.dumps(
+                    {
+                        "success": True,
+                        "task_id": task_id,
+                        "phase": phase,
+                        "passed": False,
+                        "hard_gate": gate_result,
+                        "message": f"HARD GATE FAILED — no-mistakes enforcement "
+                        f"refuses transition. {gate_result['details']}",
+                        "evidence_count": len(evidence),
+                        "bypassed": False,
+                    }
+                )
+            # Hard gate PASSED — record it as evidence and allow transition.
+            # A concurrent call that already completed this phase must not
+            # get a second copy of the evidence.
+            if phase_data["status"] != "done":
+                evidence.append(_hard_gate_evidence(gate_result))
+                phase_data["status"] = "done"
+            return json.dumps(
+                {
+                    "success": True,
+                    "task_id": task_id,
+                    "phase": phase,
+                    "passed": True,
+                    "hard_gate": gate_result,
+                    "message": f"HARD GATE PASSED — no-mistakes enforcement "
+                    f"confirmed. {gate_result.get('details', '')[:200]}",
+                    "evidence_count": len(evidence),
+                }
+            )
         # ── END HARD GATE ────────────────────────────────────────────────
 
         if all_pass:
@@ -615,25 +654,28 @@ def handle_recover(args: Dict[str, Any], **_ctx: Any) -> str:
 
     # The hard gate shells out to no-mistakes (slow, external) — do it outside
     # the in-memory lock so a concurrent status call is not blocked behind it.
+    # The phase observed here is re-validated under the second lock before
+    # anything is applied: a gate verdict only holds for the phase it gated.
     gate_result = None
+    observed_phase = None
     if strategy == "skip":
         with _pipelines_lock:
             pipeline = _pipelines.get(task_id)
-            current = pipeline["current_phase"] if pipeline else None
+            observed_phase = pipeline["current_phase"] if pipeline else None
             layer = pipeline.get("change_layer", "") if pipeline else ""
-        if pipeline and current == "qa" and layer == "code":
+        if pipeline and observed_phase == "qa" and layer == "code":
             gate_result = _enforce_hard_gate(pipeline, task_id)
-            if gate_result is not None and not gate_result["passed"]:
+            if gate_result is None or not gate_result["passed"]:
                 return json.dumps(
                     {
                         "success": False,
                         "task_id": task_id,
                         "strategy": strategy,
-                        "phase": current,
+                        "phase": observed_phase,
                         "error": (
-                            f"Cannot skip '{current}' for a CODE-layer change: the no-mistakes "
-                            f"hard gate has not passed. Use strategy='retry' (fix, then "
-                            f"re-verify) or 'escalate'."
+                            f"Cannot skip '{observed_phase}' for a CODE-layer change: "
+                            f"the no-mistakes hard gate has not passed. Use strategy='retry' "
+                            f"(fix, then re-verify) or 'escalate'."
                         ),
                         "hard_gate": gate_result,
                         "bypassed": False,
@@ -652,19 +694,36 @@ def handle_recover(args: Dict[str, Any], **_ctx: Any) -> str:
             pipeline["phases"][current]["evidence"] = []
             msg = f"Retrying phase '{current}'"
         elif strategy == "skip":
+            if current != observed_phase:
+                return json.dumps(
+                    {
+                        "success": False,
+                        "task_id": task_id,
+                        "strategy": strategy,
+                        "phase": current,
+                        "error": (
+                            f"Phase moved from '{observed_phase}' to '{current}' while the hard "
+                            f"gate was running; nothing changed — re-issue"
+                        ),
+                        **({"hard_gate": gate_result} if gate_result is not None else {}),
+                        "bypassed": False,
+                    }
+                )
+            if pipeline["phases"][current]["status"] in ("done", "skipped"):
+                return json.dumps(
+                    {
+                        "success": True,
+                        "task_id": task_id,
+                        "strategy": strategy,
+                        "phase": current,
+                        "message": f"'{current}' already done",
+                        **({"hard_gate": gate_result} if gate_result is not None else {}),
+                    }
+                )
             if gate_result is not None and gate_result["passed"]:
                 # Gate passed for this HEAD: qa is DONE (verified), not skipped.
                 pipeline["phases"][current]["status"] = "done"
-                pipeline["phases"][current]["evidence"].append(
-                    {
-                        "type": "test-suite",
-                        "key": "no-mistakes-hard-gate",
-                        "value": gate_result["details"],
-                        "status": "pass",
-                        "timestamp": time.time(),
-                        "hard_gate": True,
-                    }
-                )
+                pipeline["phases"][current]["evidence"].append(_hard_gate_evidence(gate_result))
                 msg = f"Hard gate passed for '{current}' — phase marked done (not skipped)"
             else:
                 pipeline["phases"][current]["status"] = "skipped"

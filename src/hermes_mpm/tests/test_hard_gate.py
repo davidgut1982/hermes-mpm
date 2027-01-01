@@ -24,6 +24,7 @@ from hermes_mpm.hard_gate import (
     run_hard_gate,
 )
 from hermes_mpm.pipeline import (
+    PHASES,
     _pipelines,
     _pipelines_lock,
     handle_init,
@@ -61,6 +62,8 @@ outcome: passed"""
         assert result.run_id == "01KXA4GATV5ZT67K3Y20D3HQAR"
         assert result.steps["review"] == "completed"
         assert result.steps["test"] == "completed"
+        assert result.head == "b1b6c364"
+        assert result.to_dict()["head"] == "b1b6c364"
 
     def test_parse_failed(self):
         toon = """run:
@@ -342,16 +345,24 @@ class TestHardGateEnforcement:
 
     @patch("hermes_mpm.pipeline._enforce_hard_gate")
     def test_no_repo_path_skips_gate(self, mock_enforce):
-        """If no repo_path is set, the gate is skipped (returns None)."""
-        handle_init(
-            {
+        """If no repo_path is set, the gate is skipped (returns None).
+
+        pipeline_init refuses this combination; the pipeline is written directly
+        to exercise the self-reported-evidence fallback on its own.
+        """
+        with _pipelines_lock:
+            _pipelines["no-repo"] = {
                 "task_id": "no-repo",
                 "description": "Code change without repo",
+                "current_phase": "qa",
+                "phases": {p: {"status": "pending", "evidence": []} for p in PHASES},
+                "skip_phases": [],
                 "change_layer": "code",
-                # no repo_path
+                "repo_path": "",
+                "created_at": 0.0,
+                "updated_at": 0.0,
+                "status": "active",
             }
-        )
-        _pipelines["no-repo"]["current_phase"] = "qa"
         _pipelines["no-repo"]["phases"]["qa"]["status"] = "active"
 
         # Record evidence
@@ -375,6 +386,81 @@ class TestHardGateEnforcement:
 
         # Falls back to self-reported evidence
         assert result["passed"] is True
+
+    def test_init_refuses_code_layer_without_repo_path(self):
+        """A code-layer pipeline cannot be created without a repo — the hard gate needs one."""
+        result = json.loads(
+            handle_init({"task_id": "no-repo-init", "description": "x", "change_layer": "code"})
+        )
+
+        assert result["success"] is False
+        assert "requires repo_path" in result["error"]
+        assert "no-repo-init" not in _pipelines
+
+    @patch("hermes_mpm.pipeline._enforce_hard_gate")
+    def test_code_layer_qa_gate_running_is_reported_in_progress(self, mock_enforce):
+        """A run still in progress for this HEAD is not a failure and runs outside the lock."""
+        self._init_code_pipeline()
+        _pipelines["test-task"]["current_phase"] = "qa"
+        _pipelines["test-task"]["phases"]["qa"]["status"] = "active"
+
+        def gate_outside_lock(_pipeline, _task_id):
+            assert not _pipelines_lock.locked(), "the hard gate must not run under the lock"
+            return {
+                "passed": False,
+                "outcome": "running",
+                "run_id": "01RUNNING",
+                "details": "no-mistakes run 01RUNNING still running — re-verify later",
+                "steps": {"review": "running"},
+            }
+
+        mock_enforce.side_effect = gate_outside_lock
+
+        result = json.loads(handle_verify_gate({"task_id": "test-task", "phase": "qa"}))
+
+        assert result["passed"] is False
+        assert result["in_progress"] is True
+        assert "IN PROGRESS" in result["message"] and "FAILED" not in result["message"]
+        assert result["bypassed"] is False
+        assert _pipelines["test-task"]["phases"]["qa"]["status"] == "active"
+
+    @patch("hermes_mpm.pipeline._enforce_hard_gate")
+    def test_concurrent_completion_does_not_duplicate_gate_evidence(self, mock_enforce):
+        """A concurrent call that already marked qa done gets no second evidence entry."""
+        self._init_code_pipeline()
+        _pipelines["test-task"]["current_phase"] = "qa"
+        _pipelines["test-task"]["phases"]["qa"]["status"] = "active"
+
+        def concurrent_pass(_pipeline, _task_id):
+            qa = _pipelines["test-task"]["phases"]["qa"]
+            qa["status"] = "done"
+            qa["evidence"].append(
+                {
+                    "type": "test-suite",
+                    "key": "no-mistakes-hard-gate",
+                    "value": "already recorded",
+                    "status": "pass",
+                    "timestamp": 0,
+                    "hard_gate": True,
+                }
+            )
+            return {
+                "passed": True,
+                "outcome": "passed",
+                "run_id": "01TEST",
+                "details": "no-mistakes passed all steps",
+                "steps": {"review": "completed", "test": "completed"},
+            }
+
+        mock_enforce.side_effect = concurrent_pass
+
+        result = json.loads(handle_verify_gate({"task_id": "test-task", "phase": "qa"}))
+
+        assert result["passed"] is True
+        gate_entries = [
+            e for e in _pipelines["test-task"]["phases"]["qa"]["evidence"] if e.get("hard_gate")
+        ]
+        assert len(gate_entries) == 1 and gate_entries[0]["value"] == "already recorded"
 
 
 # ---------------------------------------------------------------------------
@@ -419,6 +505,34 @@ _RUN_STARTED_PASSED = """run:
   status: completed
   head: fd0b8579
 outcome: passed
+"""
+
+# A run started by hand with a weaker skip set: outcome passed, but review was skipped.
+_WEAK_PASSED_STATUS = """run:
+  id: "01MBWEAKRUN01"
+  branch: feat/x
+  status: completed
+  head: fd0b8579
+  steps[9]{step,status,findings,duration_ms}:
+    intent,completed,0,5
+    review,skipped,0,1
+    test,completed,0,1
+    document,completed,0,1
+    lint,completed,0,1
+outcome: passed
+"""
+
+_FAILED_STATUS = """run:
+  id: "01MBFAILED01"
+  branch: feat/x
+  status: completed
+  head: fd0b8579
+  steps[9]{step,status,findings,duration_ms}:
+    review,completed,0,1
+    test,failed,0,1
+    document,completed,0,1
+    lint,completed,0,1
+outcome: failed
 """
 
 
@@ -511,3 +625,41 @@ class TestRunHardGateAttach:
         assert result.passed is False and result.outcome == "error"
         assert "default branch" in result.details
         assert "new version" not in result.details and "\x1b" not in result.details
+
+    @patch("hermes_mpm.hard_gate._current_head", return_value="fd0b8579")
+    @patch("hermes_mpm.hard_gate._check_repo_initialized", return_value=True)
+    @patch("hermes_mpm.hard_gate._check_no_mistakes_available", return_value=(True, "v1.35"))
+    def test_not_attached_when_required_step_skipped(self, _avail, _init, _head):
+        """A manual run with --skip review is not an enforced pass -> fresh run (2 calls)."""
+        outputs = iter(
+            [_run_mock(stdout=_WEAK_PASSED_STATUS), _run_mock(stdout=_RUN_STARTED_PASSED)]
+        )
+        cmds: list[list[str]] = []
+
+        def fake_run(cmd, **_kw):
+            cmds.append(cmd)
+            return next(outputs)
+
+        with patch("hermes_mpm.hard_gate.subprocess.run", side_effect=fake_run):
+            result = run_hard_gate(repo_path="/tmp/repo", intent="x")
+
+        assert result.passed is True and result.run_id == "01MBNEWRUN001"
+        assert len(cmds) == 2 and "status" in cmds[0] and "run" in cmds[1]
+
+    @patch("hermes_mpm.hard_gate._current_head", return_value="fd0b8579")
+    @patch("hermes_mpm.hard_gate._check_repo_initialized", return_value=True)
+    @patch("hermes_mpm.hard_gate._check_no_mistakes_available", return_value=(True, "v1.35"))
+    def test_failed_run_for_same_head_is_not_reattached(self, _avail, _init, _head):
+        """A failed run for this HEAD is not sticky: a fresh run starts (2 calls)."""
+        outputs = iter([_run_mock(stdout=_FAILED_STATUS), _run_mock(stdout=_RUN_STARTED_PASSED)])
+        cmds: list[list[str]] = []
+
+        def fake_run(cmd, **_kw):
+            cmds.append(cmd)
+            return next(outputs)
+
+        with patch("hermes_mpm.hard_gate.subprocess.run", side_effect=fake_run):
+            result = run_hard_gate(repo_path="/tmp/repo", intent="x")
+
+        assert result.passed is True and result.run_id == "01MBNEWRUN001"
+        assert len(cmds) == 2 and "status" in cmds[0] and "run" in cmds[1]
