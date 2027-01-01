@@ -41,9 +41,9 @@ _PINNED_VERSION_PREFIX = "v1.35"
 # decision is already final, only the post-merge monitoring is not.
 PASSING_OUTCOMES = ("passed", "checks-passed")
 
-# Steps an existing run must have completed before its pass is trusted on
-# attach. A run started with a weaker --skip set (e.g. a manual
-# `axi run --skip review,test`) did not enforce the gate and must be re-run.
+# Steps a run must have completed before its pass is trusted, whether the run
+# was attached to or freshly started. A run started with a weaker --skip set
+# (e.g. a manual `axi run --skip review,test`) did not enforce the gate.
 REQUIRED_GATE_STEPS = ("review", "test", "document", "lint")
 
 # Lines that carry no signal and must never mask a real error (B6).
@@ -186,44 +186,37 @@ def _parse_toon_status(output: str) -> GateResult:
 
     steps_txt = ", ".join(f"{k}={v}" for k, v in steps.items())
     failed = outcome == "failed" or status == "failed"
-    if outcome in PASSING_OUTCOMES and not failed:
+
+    def _result(passed: bool, result_outcome: str, details: str) -> GateResult:
         return GateResult(
-            passed=True,
-            outcome="passed",
+            passed=passed,
+            outcome=result_outcome,
             run_id=run_id,
-            details=f"no-mistakes run {run_id} {outcome} (status={status}, head={head}). "
-            f"Steps: {steps_txt}",
+            details=details,
             steps=steps,
             head=head,
+        )
+
+    if outcome in PASSING_OUTCOMES and not failed:
+        return _result(
+            True,
+            "passed",
+            f"no-mistakes run {run_id} {outcome} (status={status}, head={head}). "
+            f"Steps: {steps_txt}",
         )
     if failed:
-        return GateResult(
-            passed=False,
-            outcome="failed",
-            run_id=run_id,
-            details=f"no-mistakes run {run_id} FAILED. Steps: {steps_txt}",
-            steps=steps,
-            head=head,
-        )
+        return _result(False, "failed", f"no-mistakes run {run_id} FAILED. Steps: {steps_txt}")
     if status == "running":
         active = next((k for k, v in steps.items() if v in ("running", "fixing")), None)
-        return GateResult(
-            passed=False,
-            outcome="running",
-            run_id=run_id,
-            details=f"no-mistakes run {run_id} still running (head={head}"
+        return _result(
+            False,
+            "running",
+            f"no-mistakes run {run_id} still running (head={head}"
             f"{f', active step: {active}' if active else ''}) — re-verify later, "
             f"do not start another run",
-            steps=steps,
-            head=head,
         )
-    return GateResult(
-        passed=False,
-        outcome="error",
-        run_id=run_id,
-        details=f"no-mistakes returned unexpected status={status} outcome={outcome}",
-        steps=steps,
-        head=head,
+    return _result(
+        False, "error", f"no-mistakes returned unexpected status={status} outcome={outcome}"
     )
 
 
@@ -254,6 +247,19 @@ def _heads_match(a: Optional[str], b: Optional[str]) -> bool:
     if not a or not b:
         return False
     return a.startswith(b) or b.startswith(a)
+
+
+def _unverified_steps(steps: dict[str, str]) -> list[str]:
+    """Required gate steps a run did not complete, as 'name=status' entries.
+
+    A pass is trusted on exactly the same terms whether the run was attached
+    to or freshly started: every required step must report 'completed'.
+    """
+    return [
+        f"{step}={steps.get(step, 'missing')}"
+        for step in REQUIRED_GATE_STEPS
+        if steps.get(step) != "completed"
+    ]
 
 
 def _existing_run_status(repo_path: str) -> Optional[GateResult]:
@@ -350,9 +356,7 @@ def run_hard_gate(
         #    be re-validated.
         existing = _existing_run_status(repo_path)
         if existing is not None:
-            enforced_pass = existing.outcome == "passed" and all(
-                existing.steps.get(step) == "completed" for step in REQUIRED_GATE_STEPS
-            )
+            enforced_pass = existing.outcome == "passed" and not _unverified_steps(existing.steps)
             if existing.outcome == "running" or enforced_pass:
                 logger.info(
                     "hard_gate: attaching to existing run %s for %s — outcome=%s",
@@ -400,6 +404,22 @@ def run_hard_gate(
         if gate_result.outcome == "error" and not gate_result.run_id:
             error_detail = "\n".join(part for part in (stripped_out, stripped_err) if part)
             gate_result.details = f"no-mistakes run failed to start: {error_detail[:800]}"
+
+        # A pass that skipped (or never reported) a required step did not
+        # enforce the gate, whichever --skip set the run was started with.
+        unverified = _unverified_steps(gate_result.steps) if gate_result.passed else []
+        if unverified:
+            gate_result = GateResult(
+                passed=False,
+                outcome="failed",
+                run_id=gate_result.run_id,
+                details=(
+                    f"no-mistakes run {gate_result.run_id} reported passed but required "
+                    f"steps were not completed: {', '.join(unverified)}"
+                ),
+                steps=gate_result.steps,
+                head=gate_result.head,
+            )
 
         logger.info(
             "hard_gate: result for %s — passed=%s outcome=%s run_id=%s",

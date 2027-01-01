@@ -16,6 +16,11 @@ The gate runs outside the in-memory lock, so the phase it gated is re-validated
 before anything is applied: a concurrent call that moved or completed the phase
 makes the recover a no-op (refused or "already done"), never a double advance.
 
+A hard-gate pass is bound to the commit it validated: the evidence records the
+head, a transition refuses (and reopens the phase) when HEAD has moved since,
+and a fresh pass replaces the evidence recorded for an older commit. A pipeline
+whose last phase is done or skipped is 'completed' and may be re-initialised.
+
 All no-mistakes calls are mocked — zero real invocations.
 """
 
@@ -27,11 +32,14 @@ from unittest.mock import patch
 import pytest
 
 from hermes_mpm.pipeline import (
+    INIT_SCHEMA,
     _pipelines,
     _pipelines_lock,
     handle_init,
+    handle_record_evidence,
     handle_recover,
     handle_transition,
+    handle_verify_gate,
 )
 
 
@@ -69,6 +77,26 @@ def _gate(passed: bool) -> dict:
         "details": "gate says " + ("pass" if passed else "fail"),
         "steps": {"review": "completed", "test": "completed" if passed else "failed"},
     }
+
+
+def _gate_at(head: str) -> dict:
+    return {**_gate(True), "run_id": f"01AT{head}", "head": head}
+
+
+def _record_pass(task_id: str, head: str) -> None:
+    """Mark qa done with a hard-gate pass bound to *head*."""
+    _pipelines[task_id]["phases"]["qa"]["status"] = "done"
+    _pipelines[task_id]["phases"]["qa"]["evidence"].append(
+        {
+            "type": "test-suite",
+            "key": "no-mistakes-hard-gate",
+            "value": f"gate says pass at {head}",
+            "status": "pass",
+            "timestamp": 0,
+            "hard_gate": True,
+            "head": head,
+        }
+    )
 
 
 def _gate_evidence(qa: dict) -> list:
@@ -252,6 +280,20 @@ class TestRecoverSkipConcurrency:
         assert _pipelines["t-cfg"]["phases"]["qa"]["status"] == "done"
         assert _pipelines["t-cfg"]["current_phase"] == "qa"
 
+    @patch("hermes_mpm.pipeline._enforce_hard_gate", return_value=_gate_at("bbbb2222"))
+    def test_skip_replaces_stale_evidence_for_new_head(self, mock_gate):
+        """qa done for an older commit: a fresh pass replaces the evidence and advances."""
+        _init_code("t-code", "qa")
+        _record_pass("t-code", "aaaa1111")
+
+        out = json.loads(handle_recover({"task_id": "t-code", "strategy": "skip"}))
+
+        assert out["success"] is True and "done (not skipped)" in out["message"]
+        qa = _pipelines["t-code"]["phases"]["qa"]
+        assert qa["status"] == "done"
+        assert [e["head"] for e in _gate_evidence(qa)] == ["bbbb2222"]
+        assert _pipelines["t-code"]["current_phase"] == "documentation"
+
 
 class TestTransitionAdjacency:
     """B2: pipeline_transition must not jump over a phase whose gate was never verified."""
@@ -298,8 +340,60 @@ class TestTransitionAdjacency:
         assert _pipelines["t-skip"]["current_phase"] == "code-critic"
 
 
+class TestTransitionHeadBinding:
+    """B2: a hard-gate pass only covers the commit it validated."""
+
+    @patch("hermes_mpm.pipeline._current_head", return_value="bbbb2222")
+    def test_transition_refused_when_head_moved_since_gate_pass(self, _mock_head):
+        """qa done at aaaa1111 but HEAD is bbbb2222 -> refused, qa reopened, stale evidence kept."""
+        _init_code("t-code", "qa")
+        _record_pass("t-code", "aaaa1111")
+
+        out = json.loads(handle_transition({"task_id": "t-code", "phase": "documentation"}))
+
+        assert out["success"] is False
+        assert "qa was validated at aaaa1111 but HEAD is now bbbb2222" in out["error"]
+        assert "re-verify the gate for the new commit" in out["error"]
+        assert out["current_phase"] == "qa"
+        assert _pipelines["t-code"]["current_phase"] == "qa"
+        assert _pipelines["t-code"]["phases"]["qa"]["status"] == "active"
+        assert _gate_evidence(_pipelines["t-code"]["phases"]["qa"])[0]["head"] == "aaaa1111"
+        assert _pipelines["t-code"]["phases"]["documentation"]["status"] == "pending"
+
+    @patch("hermes_mpm.pipeline._current_head", return_value="aaaa1111abcdef")
+    def test_transition_allowed_when_head_unchanged(self, _mock_head):
+        """Same commit (long sha, prefix match) -> the transition goes through."""
+        _init_code("t-code", "qa")
+        _record_pass("t-code", "aaaa1111")
+
+        out = json.loads(handle_transition({"task_id": "t-code", "phase": "documentation"}))
+
+        assert out["success"] is True and out["current_phase"] == "documentation"
+        assert _pipelines["t-code"]["phases"]["qa"]["status"] == "done"
+
+    @patch("hermes_mpm.pipeline._current_head")
+    def test_transition_without_gate_evidence_does_not_read_head(self, mock_head):
+        """Phases verified by self-reported evidence carry no head to bind."""
+        _init_code("t-code", "code-critic")
+        _pipelines["t-code"]["phases"]["code-critic"]["status"] = "done"
+
+        out = json.loads(handle_transition({"task_id": "t-code", "phase": "qa"}))
+
+        assert out["success"] is True
+        mock_head.assert_not_called()
+
+
 class TestInitGuard:
     """B2: pipeline_init must not be able to configure the hard gate away or reset evidence."""
+
+    def test_init_refuses_missing_change_layer(self):
+        """The layer must be declared explicitly; omitting it yields no gate-less pipeline."""
+        out = json.loads(handle_init({"task_id": "t-nolayer", "description": "code change"}))
+
+        assert out["success"] is False
+        assert "change_layer is required" in out["error"]
+        assert "t-nolayer" not in _pipelines
+        assert "change_layer" in INIT_SCHEMA["parameters"]["required"]
 
     def test_init_refuses_qa_in_skip_phases_for_code_layer(self):
         out = json.loads(
@@ -356,10 +450,93 @@ class TestInitGuard:
         assert kept == [{"key": "keep", "status": "pass"}]
 
     def test_init_allows_reset_of_blocked_pipeline(self):
-        handle_init({"task_id": "t-blocked", "description": "config", "change_layer": "config"})
+        handle_init(
+            {"task_id": "t-blocked", "description": "config", "change_layer": "config"}
+        )
         handle_recover({"task_id": "t-blocked", "strategy": "escalate"})
 
-        out = json.loads(handle_init({"task_id": "t-blocked", "description": "again"}))
+        out = json.loads(
+            handle_init(
+                {"task_id": "t-blocked", "description": "again", "change_layer": "config"}
+            )
+        )
 
         assert out["success"] is True
         assert _pipelines["t-blocked"]["status"] == "active"
+
+
+class TestCompletionStatus:
+    """A finished pipeline leaves 'active' so its task_id can be reused."""
+
+    def test_verify_last_phase_marks_pipeline_completed_and_allows_reinit(self):
+        handle_init(
+            {"task_id": "t-done", "description": "config", "change_layer": "config"}
+        )
+        _at_phase("t-done", "documentation")
+        handle_record_evidence(
+            {
+                "task_id": "t-done",
+                "phase": "documentation",
+                "type": "documentation",
+                "key": "docs",
+                "value": "written",
+                "status": "pass",
+            }
+        )
+
+        out = json.loads(handle_verify_gate({"task_id": "t-done", "phase": "documentation"}))
+
+        assert out["passed"] is True
+        assert _pipelines["t-done"]["phases"]["documentation"]["status"] == "done"
+        assert _pipelines["t-done"]["status"] == "completed"
+
+        out = json.loads(
+            handle_init(
+                {"task_id": "t-done", "description": "again", "change_layer": "config"}
+            )
+        )
+
+        assert out["success"] is True
+        assert _pipelines["t-done"]["status"] == "active"
+        assert _pipelines["t-done"]["current_phase"] == "research"
+
+    def test_verify_earlier_phase_keeps_pipeline_active(self):
+        handle_init(
+            {"task_id": "t-mid", "description": "config", "change_layer": "config"}
+        )
+        _at_phase("t-mid", "qa")
+        handle_record_evidence(
+            {
+                "task_id": "t-mid",
+                "phase": "qa",
+                "type": "test",
+                "key": "tests",
+                "value": "passed",
+                "status": "pass",
+            }
+        )
+
+        handle_verify_gate({"task_id": "t-mid", "phase": "qa"})
+
+        assert _pipelines["t-mid"]["phases"]["qa"]["status"] == "done"
+        assert _pipelines["t-mid"]["status"] == "active"
+
+    def test_skip_last_phase_marks_pipeline_completed(self):
+        handle_init(
+            {"task_id": "t-last", "description": "config", "change_layer": "config"}
+        )
+        _at_phase("t-last", "documentation")
+
+        out = json.loads(handle_recover({"task_id": "t-last", "strategy": "skip"}))
+
+        assert out["success"] is True
+        assert _pipelines["t-last"]["phases"]["documentation"]["status"] == "skipped"
+        assert _pipelines["t-last"]["status"] == "completed"
+
+        out = json.loads(
+            handle_init(
+                {"task_id": "t-last", "description": "again", "change_layer": "config"}
+            )
+        )
+
+        assert out["success"] is True

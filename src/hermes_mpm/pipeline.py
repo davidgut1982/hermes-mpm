@@ -17,9 +17,9 @@ import json
 import logging
 import threading
 import time
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
-from .hard_gate import run_hard_gate
+from .hard_gate import _current_head, _heads_match, run_hard_gate
 
 logger = logging.getLogger("hermes_mpm.pipeline")
 
@@ -99,8 +99,8 @@ INIT_SCHEMA: Dict[str, Any] = {
                 "type": "string",
                 "enum": ["code", "config", "prompt", "skill"],
                 "description": (
-                    "The layer being modified. 'code' triggers no-mistakes hard gate "
-                    "enforcement at the qa phase. Other layers use self-reported evidence."
+                    "Required. The layer being modified. 'code' triggers no-mistakes hard "
+                    "gate enforcement at the qa phase. Other layers use self-reported evidence."
                 ),
             },
             "repo_path": {
@@ -111,7 +111,7 @@ INIT_SCHEMA: Dict[str, Any] = {
                 ),
             },
         },
-        "required": ["task_id", "description"],
+        "required": ["task_id", "description", "change_layer"],
     },
 }
 
@@ -300,7 +300,11 @@ def _enforce_hard_gate(pipeline: Dict[str, Any], task_id: str) -> Dict[str, Any]
 
 
 def _hard_gate_evidence(gate_result: Dict[str, Any]) -> Dict[str, Any]:
-    """Evidence entry recorded when the no-mistakes hard gate passes."""
+    """Evidence entry recorded when the no-mistakes hard gate passes.
+
+    Carries the commit the gate validated so a later transition can tell
+    whether the pass still applies to the repository's HEAD.
+    """
     return {
         "type": "test-suite",
         "key": "no-mistakes-hard-gate",
@@ -308,7 +312,50 @@ def _hard_gate_evidence(gate_result: Dict[str, Any]) -> Dict[str, Any]:
         "status": "pass",
         "timestamp": time.time(),
         "hard_gate": True,
+        "head": gate_result.get("head"),
     }
+
+
+def _validated_head(phase_data: Dict[str, Any]) -> Optional[str]:
+    """Commit the most recent hard-gate pass recorded for a phase validated, if any."""
+    for ev in reversed(phase_data.get("evidence", [])):
+        if ev.get("hard_gate"):
+            return ev.get("head")
+    return None
+
+
+def _stale_gate_evidence(evidence: list, head: Optional[str]) -> list:
+    """Hard-gate entries recorded for a commit other than *head*.
+
+    Only entries whose head and *head* are both known can be judged stale;
+    a headless entry is never treated as stale.
+    """
+    if not head:
+        return []
+    return [
+        e
+        for e in evidence
+        if e.get("hard_gate") and e.get("head") and not _heads_match(e["head"], head)
+    ]
+
+
+def _mark_phase_done(pipeline: Dict[str, Any], phase: str, phase_data: Dict[str, Any]) -> None:
+    """Mark a phase done; a pipeline whose last phase is done is completed, not active."""
+    phase_data["status"] = "done"
+    if phase == PHASES[-1]:
+        pipeline["status"] = "completed"
+
+
+def _record_gate_pass(
+    pipeline: Dict[str, Any], phase: str, phase_data: Dict[str, Any], gate_result: Dict[str, Any]
+) -> None:
+    """Record a hard-gate pass for the current commit, replacing evidence for an older one."""
+    evidence = phase_data.setdefault("evidence", [])
+    for ev in _stale_gate_evidence(evidence, gate_result.get("head")):
+        evidence.remove(ev)
+    if not any(e.get("hard_gate") for e in evidence):
+        evidence.append(_hard_gate_evidence(gate_result))
+    _mark_phase_done(pipeline, phase, phase_data)
 
 
 # ---------------------------------------------------------------------------
@@ -321,8 +368,20 @@ def handle_init(args: Dict[str, Any], **_ctx: Any) -> str:
     task_id = args["task_id"]
     description = args.get("description", "")
     skip_phases = args.get("skip_phases", [])
-    change_layer = args.get("change_layer", "")
+    change_layer = args.get("change_layer") or ""
     repo_path = args.get("repo_path", "")
+
+    if not change_layer:
+        return json.dumps(
+            {
+                "success": False,
+                "task_id": task_id,
+                "error": (
+                    "change_layer is required: declare code, config, prompt or skill — "
+                    "the qa hard gate only fires for code"
+                ),
+            }
+        )
 
     if change_layer == "code" and not repo_path:
         return json.dumps(
@@ -452,6 +511,27 @@ def handle_transition(args: Dict[str, Any], **_ctx: Any) -> str:
                             f"verify its gate first."
                         ),
                         "current_phase": current,
+                    }
+                )
+
+        # A hard-gate pass only covers the commit it validated. If HEAD moved
+        # since, the phase is no longer verified: reopen it instead of letting
+        # unvalidated commits through. The stale evidence is kept for the record.
+        validated = _validated_head(pipeline["phases"][current])
+        if validated and pipeline.get("change_layer") == "code" and pipeline.get("repo_path"):
+            now_head = _current_head(pipeline["repo_path"])
+            if not _heads_match(validated, now_head):
+                pipeline["phases"][current]["status"] = "active"
+                return json.dumps(
+                    {
+                        "success": False,
+                        "error": (
+                            f"{current} was validated at {validated} but HEAD is now "
+                            f"{now_head or 'unknown'} — re-verify the gate for the new commit"
+                        ),
+                        "current_phase": current,
+                        "validated_head": validated,
+                        "current_head": now_head,
                     }
                 )
 
@@ -599,11 +679,10 @@ def handle_verify_gate(args: Dict[str, Any], **_ctx: Any) -> str:
                     }
                 )
             # Hard gate PASSED — record it as evidence and allow transition.
-            # A concurrent call that already completed this phase must not
-            # get a second copy of the evidence.
-            if phase_data["status"] != "done":
-                evidence.append(_hard_gate_evidence(gate_result))
-                phase_data["status"] = "done"
+            # A concurrent call that already completed this phase for the same
+            # commit must not get a second copy; a pass for a newer commit
+            # replaces the evidence recorded for the old one.
+            _record_gate_pass(pipeline, phase, phase_data, gate_result)
             return json.dumps(
                 {
                     "success": True,
@@ -619,7 +698,7 @@ def handle_verify_gate(args: Dict[str, Any], **_ctx: Any) -> str:
         # ── END HARD GATE ────────────────────────────────────────────────
 
         if all_pass:
-            phase_data["status"] = "done"
+            _mark_phase_done(pipeline, phase, phase_data)
 
         return json.dumps(
             {
@@ -765,7 +844,11 @@ def handle_recover(args: Dict[str, Any], **_ctx: Any) -> str:
                         "bypassed": False,
                     }
                 )
-            if pipeline["phases"][current]["status"] in ("done", "skipped"):
+            phase_data = pipeline["phases"][current]
+            # A phase completed for an older commit is not done for this one: a
+            # fresh pass replaces the stale evidence instead of being a no-op.
+            stale = _stale_gate_evidence(phase_data["evidence"], (gate_result or {}).get("head"))
+            if phase_data["status"] in ("done", "skipped") and not stale:
                 return json.dumps(
                     {
                         "success": True,
@@ -778,16 +861,17 @@ def handle_recover(args: Dict[str, Any], **_ctx: Any) -> str:
                 )
             if gate_result is not None and gate_result["passed"]:
                 # Gate passed for this HEAD: qa is DONE (verified), not skipped.
-                pipeline["phases"][current]["status"] = "done"
-                pipeline["phases"][current]["evidence"].append(_hard_gate_evidence(gate_result))
+                _record_gate_pass(pipeline, current, phase_data, gate_result)
                 msg = f"Hard gate passed for '{current}' — phase marked done (not skipped)"
             else:
-                pipeline["phases"][current]["status"] = "skipped"
+                phase_data["status"] = "skipped"
                 msg = f"Skipped phase '{current}'"
             next_p = _next_phase(current)
             if next_p:
                 pipeline["current_phase"] = next_p
                 pipeline["phases"][next_p]["status"] = "active"
+            else:
+                pipeline["status"] = "completed"
         else:  # escalate
             pipeline["status"] = "blocked"
             msg = f"Escalated — pipeline blocked at '{current}'"

@@ -132,6 +132,29 @@ outcome: checks-passed"""
         toon = 'run:\n  id: "r2"\n  status: running\noutcome: failed'
         assert _parse_toon_status(toon).outcome == "failed"
 
+    def test_parse_carries_run_id_head_and_steps_on_every_outcome(self):
+        """run_id, head and steps are bound once, so every outcome branch carries them."""
+        toon = "\n".join(
+            [
+                "run:",
+                '  id: "r3"',
+                "  head: c0ffee12",
+                "  steps[2]{step,status,findings,duration_ms}:",
+                "    review,completed,0,1",
+                "    test,completed,0,1",
+            ]
+        )
+        for tail, outcome in (
+            ("outcome: passed", "passed"),
+            ("outcome: failed", "failed"),
+            ("status: running\noutcome: pending", "running"),
+            ("status: weird\noutcome: odd", "error"),
+        ):
+            result = _parse_toon_status(f"{toon}\n{tail}")
+            assert result.outcome == outcome
+            assert result.run_id == "r3" and result.head == "c0ffee12"
+            assert result.steps == {"review": "completed", "test": "completed"}
+
 
 # ---------------------------------------------------------------------------
 # Availability tests
@@ -226,6 +249,7 @@ class TestHardGateEnforcement:
             "run_id": "01TEST",
             "details": "no-mistakes passed all steps",
             "steps": {"review": "completed", "test": "completed"},
+            "head": "fd0b8579",
         }
 
         # Record some self-reported evidence (should be ignored/overridden)
@@ -248,6 +272,11 @@ class TestHardGateEnforcement:
         # Hard gate was called
         mock_enforce.assert_called_once()
         assert result["passed"] is True
+        # The evidence records the commit the gate validated
+        gate_entries = [
+            e for e in _pipelines["test-task"]["phases"]["qa"]["evidence"] if e.get("hard_gate")
+        ]
+        assert len(gate_entries) == 1 and gate_entries[0]["head"] == "fd0b8579"
 
     @patch("hermes_mpm.pipeline._enforce_hard_gate")
     def test_code_layer_qa_gate_blocks_on_failure(self, mock_enforce):
@@ -462,6 +491,42 @@ class TestHardGateEnforcement:
         ]
         assert len(gate_entries) == 1 and gate_entries[0]["value"] == "already recorded"
 
+    @patch("hermes_mpm.pipeline._enforce_hard_gate")
+    def test_verify_replaces_stale_gate_evidence_for_new_head(self, mock_enforce):
+        """qa already done for an older commit: a pass for the new HEAD replaces that evidence."""
+        self._init_code_pipeline()
+        _pipelines["test-task"]["current_phase"] = "qa"
+        qa = _pipelines["test-task"]["phases"]["qa"]
+        qa["status"] = "done"
+        qa["evidence"].append(
+            {
+                "type": "test-suite",
+                "key": "no-mistakes-hard-gate",
+                "value": "validated at aaaa1111",
+                "status": "pass",
+                "timestamp": 0,
+                "hard_gate": True,
+                "head": "aaaa1111",
+            }
+        )
+        mock_enforce.return_value = {
+            "passed": True,
+            "outcome": "passed",
+            "run_id": "01NEW",
+            "details": "no-mistakes passed all steps",
+            "steps": {"review": "completed", "test": "completed"},
+            "head": "bbbb2222",
+        }
+
+        result = json.loads(handle_verify_gate({"task_id": "test-task", "phase": "qa"}))
+
+        assert result["passed"] is True
+        assert qa["status"] == "done"
+        gate_entries = [e for e in qa["evidence"] if e.get("hard_gate")]
+        assert [(e["value"], e["head"]) for e in gate_entries] == [
+            ("no-mistakes passed all steps", "bbbb2222")
+        ]
+
 
 # ---------------------------------------------------------------------------
 # run_hard_gate — attach to an existing run for this HEAD (B6)
@@ -504,6 +569,11 @@ _RUN_STARTED_PASSED = """run:
   id: "01MBNEWRUN001"
   status: completed
   head: fd0b8579
+  steps[4]{step,status,findings,duration_ms}:
+    review,completed,0,1
+    test,completed,0,1
+    document,completed,0,1
+    lint,completed,0,1
 outcome: passed
 """
 
@@ -663,3 +733,44 @@ class TestRunHardGateAttach:
 
         assert result.passed is True and result.run_id == "01MBNEWRUN001"
         assert len(cmds) == 2 and "status" in cmds[0] and "run" in cmds[1]
+
+    @patch("hermes_mpm.hard_gate._current_head", return_value="fd0b8579")
+    @patch("hermes_mpm.hard_gate._check_repo_initialized", return_value=True)
+    @patch("hermes_mpm.hard_gate._check_no_mistakes_available", return_value=(True, "v1.35"))
+    def test_fresh_run_with_required_step_skipped_is_not_a_pass(self, _avail, _init, _head):
+        """A fresh run reporting passed with review skipped is failed, naming the step."""
+        outputs = iter([_run_mock(stdout=""), _run_mock(stdout=_WEAK_PASSED_STATUS)])
+
+        def fake_run(cmd, **_kw):
+            return next(outputs)
+
+        with patch("hermes_mpm.hard_gate.subprocess.run", side_effect=fake_run):
+            result = run_hard_gate(repo_path="/tmp/repo", intent="x")
+
+        assert result.passed is False and result.outcome == "failed"
+        assert result.run_id == "01MBWEAKRUN01"
+        assert "review=skipped" in result.details and "test=" not in result.details
+
+    @patch("hermes_mpm.hard_gate._current_head", return_value="fd0b8579")
+    @patch("hermes_mpm.hard_gate._check_repo_initialized", return_value=True)
+    @patch("hermes_mpm.hard_gate._check_no_mistakes_available", return_value=(True, "v1.35"))
+    def test_fresh_run_without_reported_steps_is_not_a_pass(self, _avail, _init, _head):
+        """A fresh run reporting passed but no steps at all is failed on the same terms."""
+        no_steps = """run:
+  id: "01MBNOSTEPS1"
+  head: fd0b8579
+  status: completed
+outcome: passed
+"""
+        outputs = iter([_run_mock(stdout=""), _run_mock(stdout=no_steps)])
+
+        def fake_run(cmd, **_kw):
+            return next(outputs)
+
+        with patch("hermes_mpm.hard_gate.subprocess.run", side_effect=fake_run):
+            result = run_hard_gate(repo_path="/tmp/repo", intent="x")
+
+        assert result.passed is False and result.outcome == "failed"
+        assert result.run_id == "01MBNOSTEPS1"
+        for step in ("review", "test", "document", "lint"):
+            assert f"{step}=missing" in result.details
