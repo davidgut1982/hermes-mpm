@@ -1,18 +1,23 @@
 """no-mistakes hard gate — real executor enforcement for CODE-layer changes.
 
 This module shells out to `no-mistakes axi run` and parses the TOON output to
-determine a real pass/fail. It is called by pipeline_verify_gate / pipeline_transition
-for the qa phase when the change is CODE-layer, making the gate a CODE-side
-enforcement point that the LLM cannot bypass by self-reporting evidence.
+determine a real pass/fail. Before starting a run it reads `no-mistakes axi
+status` and attaches to an existing run for the repo's HEAD instead of
+duplicating it (see `_existing_run_status`). It is called by
+pipeline_verify_gate / pipeline_recover for the qa phase when the change is
+CODE-layer, making the gate a CODE-side enforcement point that the LLM cannot
+bypass by self-reporting evidence.
 
-The gate is per-repo serialized via a file lock to prevent concurrent
+The gate is per-repo serialized via an in-process lock to prevent concurrent
 no-mistakes runs from colliding on .no-mistakes/ on-disk state (finding G3
 from the Option 1.5 critic review).
 
-If no-mistakes is not installed, not initialized, or the repo has no
-no-mistakes gate, the hard gate returns a structured "unavailable" result
-rather than blocking — the pipeline falls back to self-reported evidence.
-This fallback does NOT apply to CB#8-governed changes (those HALT).
+The gate is fail-closed: any outcome other than a pass (failed, running,
+"unavailable", error — see `run_hard_gate`) has passed=False and makes the
+caller refuse the transition or skip. There is no self-reported fallback for
+a CODE-layer qa gate, and a pass is trusted only when every step in
+REQUIRED_GATE_STEPS completed, whether the run was attached to or freshly
+started.
 """
 
 from __future__ import annotations
@@ -320,12 +325,19 @@ def run_hard_gate(
         timeout: Maximum seconds to wait for the run to complete.
 
     Returns:
-        GateResult with structured pass/fail and step details.
+        GateResult with structured pass/fail and step details. Before a run is
+        started, an existing run for the repo's HEAD is attached to
+        (`_existing_run_status`): a passed run with every required step
+        completed is returned as-is, a running one as outcome="running" with
+        passed=False. The same attach is attempted after a lock wait or a
+        client timeout. A pass with a required step not completed is
+        downgraded to outcome="failed".
 
-    The caller (pipeline_verify_gate) uses .passed to determine whether
-    the gate transition is allowed. If no-mistakes is unavailable, the
-    result is outcome="unavailable" with passed=False — the caller decides
-    whether to fall back to self-reported evidence or HALT.
+    The callers (pipeline_verify_gate / pipeline_recover) use .passed to
+    determine whether the gate transition or skip is allowed; every other
+    outcome — failed, running, "unavailable" (no-mistakes not installed, not
+    initialized, or no gate in the repo), error — has passed=False and is
+    refused. The pipeline does not fall back to self-reported evidence.
     """
     # 1. Check availability
     available, version_msg = _check_no_mistakes_available()

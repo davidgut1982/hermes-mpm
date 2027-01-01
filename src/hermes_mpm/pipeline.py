@@ -121,7 +121,9 @@ TRANSITION_SCHEMA: Dict[str, Any] = {
     "name": "pipeline_transition",
     "description": (
         "Transition the pipeline to the next phase. Validates that the current phase's "
-        "gate has passed before allowing the move."
+        "gate has passed before allowing the move; no non-skipped phase may be jumped "
+        "over, and a hard-gate pass only covers the commit it validated — a moved HEAD "
+        "reopens the phase for re-verification."
     ),
     "parameters": {
         "type": "object",
@@ -197,7 +199,9 @@ VERIFY_GATE_SCHEMA: Dict[str, Any] = {
     "name": "pipeline_verify_gate",
     "description": (
         "Verify whether all conditions for the current phase's gate have been met. "
-        "Returns pass/fail with details on missing evidence."
+        "Returns pass/fail with details on missing evidence. For CODE-layer changes at "
+        "the qa phase the no-mistakes hard gate decides; in_progress=true means a run "
+        "is already active for this HEAD — re-verify later, do not start another."
     ),
     "parameters": {
         "type": "object",
@@ -270,12 +274,14 @@ def _enforce_hard_gate(pipeline: Dict[str, Any], task_id: str) -> Dict[str, Any]
     """Invoke the no-mistakes hard gate for CODE-layer changes.
 
     Returns a dict with the gate result, or None if the gate was not invoked
-    (e.g. no repo_path configured). The caller uses .passed to determine
-    whether the transition is allowed.
+    (no repo_path configured — pipeline_init refuses that for code-layer
+    changes). The caller uses .passed to determine whether the transition or
+    skip is allowed.
 
-    If no-mistakes is unavailable, the gate returns outcome="unavailable" —
-    the caller decides whether to fall back or HALT. For CB#8-governed changes
-    this should HALT; for non-critical changes the fallback is advisory.
+    Fail-closed: every non-pass outcome — "unavailable" (no-mistakes not
+    installed, not initialized, or no gate in the repo), failed, running,
+    error — has passed=False and is refused by the caller; there is no
+    self-reported fallback.
     """
     repo_path = pipeline.get("repo_path", "")
     if not repo_path:
