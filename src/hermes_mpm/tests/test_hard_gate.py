@@ -134,6 +134,36 @@ outcome: checks-passed"""
         toon = 'run:\n  id: "r2"\n  status: running\noutcome: failed'
         assert _parse_toon_status(toon).outcome == "failed"
 
+    def test_parse_running_with_all_required_steps_completed_is_a_pass(self):
+        """Live shape observed 2027-01-01: `axi status` during the CI monitor prints
+        status=running and NO outcome line; review/test/document/lint are all completed.
+        That is the same state `axi run` reports as checks-passed -> pass."""
+        toon = """run:
+  id: "01MB7SE2JFC8YB7CS3YXV6PSHD"
+  branch: fix/x
+  status: running
+  head: 000bab31
+  steps[9]{step,status,findings,duration_ms}:
+    intent,completed,0,5
+    rebase,completed,0,1280
+    review,completed,6,5767842
+    test,completed,1,793864
+    document,completed,1,432739
+    lint,completed,0,4
+    push,completed,0,2216
+    pr,completed,0,42758
+    ci,running,0,0
+  active_steps[1]{step,status,active_for,last_activity,agent_pid,round}:
+    ci,running,1m6s,"0s ago: log: no CI checks reported - still monitoring","",starting
+help[5]: "CI checks passed - the PR is ready."
+"""
+        result = _parse_toon_status(toon)
+        assert result.passed is True and result.outcome == "passed"
+        assert result.head == "000bab31"
+        assert "CI monitor only" in result.details
+        # the active_steps row must not have overwritten the ci step status
+        assert result.steps["ci"] == "running" and result.steps["review"] == "completed"
+
     def test_parse_carries_run_id_head_and_steps_on_every_outcome(self):
         """run_id, head and steps are bound once, so every outcome branch carries them."""
         toon = "\n".join(

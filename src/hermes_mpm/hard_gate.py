@@ -214,6 +214,17 @@ def _parse_toon_status(output: str) -> GateResult:
     if failed:
         return _result(False, "failed", f"no-mistakes run {run_id} FAILED. Steps: {steps_txt}")
     if status == "running":
+        # `axi status` prints no `outcome:` while the CI monitor step is still
+        # watching the PR. If every enforced quality step has already completed,
+        # the gate has decided — only post-merge monitoring remains (the same
+        # state `axi run` reports as outcome=checks-passed).
+        if not _unverified_steps(steps):
+            return _result(
+                True,
+                "passed",
+                f"no-mistakes run {run_id} checks-passed (status=running — CI monitor only, "
+                f"head={head}). Steps: {steps_txt}",
+            )
         active = next((k for k, v in steps.items() if v in ("running", "fixing")), None)
         return _result(
             False,
