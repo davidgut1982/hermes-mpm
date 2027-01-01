@@ -121,9 +121,9 @@ TRANSITION_SCHEMA: Dict[str, Any] = {
     "name": "pipeline_transition",
     "description": (
         "Transition the pipeline to the next phase. Validates that the current phase's "
-        "gate has passed before allowing the move; no non-skipped phase may be jumped "
-        "over, and a hard-gate pass only covers the commit it validated — a moved HEAD "
-        "reopens the phase for re-verification."
+        "gate has passed before allowing the move; no phase that is neither verified (done) "
+        "nor explicitly skipped may be jumped over, and a hard-gate pass only covers the "
+        "commit it validated — a moved HEAD reopens the phase for re-verification."
     ),
     "parameters": {
         "type": "object",
@@ -275,8 +275,8 @@ def _enforce_hard_gate(pipeline: Dict[str, Any], task_id: str) -> Dict[str, Any]
 
     Returns a dict with the gate result, or None if the gate was not invoked
     (no repo_path configured — pipeline_init refuses that for code-layer
-    changes). The caller uses .passed to determine whether the transition or
-    skip is allowed.
+    changes). The caller treats None like any non-pass outcome: refused, never
+    a self-reported fallback.
 
     Fail-closed: every non-pass outcome — "unavailable" (no-mistakes not
     installed, not initialized, or no gate in the repo), failed, running,
@@ -347,6 +347,11 @@ def _stale_gate_evidence(evidence: list, head: Optional[str]) -> list:
     ]
 
 
+def _unbound_gate_evidence(evidence: list) -> list:
+    """Hard-gate entries that carry no commit, so the HEAD binding cannot see them."""
+    return [e for e in evidence if e.get("hard_gate") and not e.get("head")]
+
+
 def _mark_phase_done(pipeline: Dict[str, Any], phase: str, phase_data: Dict[str, Any]) -> None:
     """Mark a phase done; a pipeline whose last phase is done is completed, not active."""
     phase_data["status"] = "done"
@@ -357,10 +362,14 @@ def _mark_phase_done(pipeline: Dict[str, Any], phase: str, phase_data: Dict[str,
 def _record_gate_pass(
     pipeline: Dict[str, Any], phase: str, phase_data: Dict[str, Any], gate_result: Dict[str, Any]
 ) -> None:
-    """Record a hard-gate pass for the current commit, replacing evidence for an older one."""
+    """Record a hard-gate pass for the current commit, replacing evidence recorded
+    for another commit or without one."""
     evidence = phase_data.setdefault("evidence", [])
     for ev in _stale_gate_evidence(evidence, gate_result.get("head")):
         evidence.remove(ev)
+    if gate_result.get("head"):
+        for ev in _unbound_gate_evidence(evidence):
+            evidence.remove(ev)
     if not any(e.get("hard_gate") for e in evidence):
         evidence.append(_hard_gate_evidence(gate_result))
     _mark_phase_done(pipeline, phase, phase_data)
@@ -520,14 +529,16 @@ def handle_transition(args: Dict[str, Any], **_ctx: Any) -> str:
                 }
             )
 
-        for between in PHASES[_phase_index(current) + 1 : _phase_index(target)]:
+        stepping_over = PHASES[_phase_index(current) + 1 : _phase_index(target)]
+        for between in stepping_over:
             between_status = pipeline["phases"][between]["status"]
-            if between_status != "skipped":
+            if between_status not in ("skipped", "done"):
                 return json.dumps(
                     {
                         "success": False,
                         "error": (
-                            f"Cannot jump over '{between}' (status={between_status}) — "
+                            f"Cannot jump over '{between}' (status={between_status}) — only a "
+                            f"verified (done) or skipped phase can be stepped over; "
                             f"verify its gate first."
                         ),
                         "current_phase": current,
@@ -537,23 +548,26 @@ def handle_transition(args: Dict[str, Any], **_ctx: Any) -> str:
         # A hard-gate pass only covers the commit it validated. If HEAD moved
         # since, the phase is no longer verified: reopen it instead of letting
         # unvalidated commits through. The stale evidence is kept for the record.
-        validated = _validated_head(pipeline["phases"][current])
-        if validated and pipeline.get("change_layer") == "code" and pipeline.get("repo_path"):
-            now_head = _current_head(pipeline["repo_path"])
-            if not _heads_match(validated, now_head):
-                pipeline["phases"][current]["status"] = "active"
-                return json.dumps(
-                    {
-                        "success": False,
-                        "error": (
-                            f"{current} was validated at {validated} but HEAD is now "
-                            f"{now_head or 'unknown'} — re-verify the gate for the new commit"
-                        ),
-                        "current_phase": current,
-                        "validated_head": validated,
-                        "current_head": now_head,
-                    }
-                )
+        for bound_phase in [current] + [
+            p for p in stepping_over if pipeline["phases"][p]["status"] == "done"
+        ]:
+            validated = _validated_head(pipeline["phases"][bound_phase])
+            if validated and pipeline.get("change_layer") == "code" and pipeline.get("repo_path"):
+                now_head = _current_head(pipeline["repo_path"])
+                if not _heads_match(validated, now_head):
+                    pipeline["phases"][bound_phase]["status"] = "active"
+                    return json.dumps(
+                        {
+                            "success": False,
+                            "error": (
+                                f"{bound_phase} was validated at {validated} but HEAD is now "
+                                f"{now_head or 'unknown'} — re-verify the gate for the new commit"
+                            ),
+                            "current_phase": current,
+                            "validated_head": validated,
+                            "current_head": now_head,
+                        }
+                    )
 
         pipeline["current_phase"] = target
         pipeline["phases"][target]["status"] = "active"
@@ -683,6 +697,24 @@ def handle_verify_gate(args: Dict[str, Any], **_ctx: Any) -> str:
         pending = [e for e in evidence if e.get("status") == "pending"]
 
         all_pass = len(evidence) > 0 and len(failed_items) == 0 and len(pending) == 0
+
+        if needs_hard_gate and gate_result is None:
+            if phase_data["status"] == "done":
+                phase_data["status"] = "active"
+            return json.dumps(
+                {
+                    "success": True,
+                    "task_id": task_id,
+                    "phase": phase,
+                    "passed": False,
+                    "message": (
+                        "HARD GATE UNAVAILABLE — code-layer change without repo_path; "
+                        "the no-mistakes gate cannot run"
+                    ),
+                    "evidence_count": len(evidence),
+                    "bypassed": False,
+                }
+            )
 
         if gate_result is not None:
             # A pass on record does not survive a gate that now fails or is
@@ -894,6 +926,12 @@ def handle_recover(args: Dict[str, Any], **_ctx: Any) -> str:
             # fresh pass replaces the stale evidence instead of being a no-op.
             stale = _stale_gate_evidence(phase_data["evidence"], (gate_result or {}).get("head"))
             if phase_data["status"] in ("done", "skipped") and not stale:
+                if (
+                    gate_result is not None
+                    and gate_result.get("head")
+                    and _unbound_gate_evidence(phase_data["evidence"])
+                ):
+                    _record_gate_pass(pipeline, current, phase_data, gate_result)
                 return json.dumps(
                     {
                         "success": True,

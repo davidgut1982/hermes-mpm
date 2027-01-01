@@ -142,8 +142,8 @@ qa gate is enforced by `no-mistakes`, not by self-reported evidence:
   skipped). The run's **outcome** decides: `passed` or `checks-passed` is a
   pass even while the CI monitor is still running, and counts only when the
   review, test, document and lint steps all completed. Anything else —
-  no-mistakes missing, repo not initialized, failed, still running, error —
-  is refused; there is no self-reported fallback.
+  no-mistakes missing, repo not initialized, no `repo_path`, failed, still
+  running, error — is refused; there is no self-reported fallback.
 - Before starting a run the gate reads `no-mistakes axi status`: an existing
   run for the current HEAD is attached (a full pass reused, a running one
   reported as in progress), never duplicated. `in_progress: true` means wait
@@ -151,7 +151,8 @@ qa gate is enforced by `no-mistakes`, not by self-reported evidence:
 - A qa pass is bound to the commit it validated: commit again and the next
   `pipeline_transition` reopens qa for re-verification.
 - qa cannot be skipped: `skip_phases` must not include `qa` and
-  `pipeline_transition` cannot jump over a non-skipped phase.
+  `pipeline_transition` cannot jump over a phase that is neither verified
+  (done) nor skipped.
   `pipeline_recover` with `strategy: skip` at qa invokes the gate — a pass
   marks the phase **done** (not skipped), anything else is refused (retry or
   escalate).

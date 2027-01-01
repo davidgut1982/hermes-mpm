@@ -300,6 +300,34 @@ class TestRecoverSkipConcurrency:
         assert [e["head"] for e in _gate_evidence(qa)] == ["bbbb2222"]
         assert _pipelines["t-code"]["current_phase"] == "documentation"
 
+    @patch("hermes_mpm.pipeline._enforce_hard_gate", return_value=_gate_at("bbbb2222"))
+    def test_skip_already_done_rebinds_headless_gate_evidence(self, mock_gate):
+        """qa already done with a headless gate entry: the pass in hand records
+        its head, no double advance."""
+        _init_code("t-code", "qa")
+        qa = _pipelines["t-code"]["phases"]["qa"]
+        qa["status"] = "done"
+        qa["evidence"].append(
+            {
+                "type": "test-suite",
+                "key": "no-mistakes-hard-gate",
+                "value": "gate says pass without a head",
+                "status": "pass",
+                "timestamp": 0,
+                "hard_gate": True,
+            }
+        )
+
+        out = json.loads(handle_recover({"task_id": "t-code", "strategy": "skip"}))
+
+        assert out["success"] is True and "'qa' already done" in out["message"]
+        assert [(e["value"], e["head"]) for e in _gate_evidence(qa)] == [
+            ("gate says pass", "bbbb2222")
+        ]
+        assert qa["status"] == "done"
+        assert _pipelines["t-code"]["current_phase"] == "qa"
+        assert _pipelines["t-code"]["phases"]["documentation"]["status"] == "pending"
+
 
 class TestTransitionAdjacency:
     """B2: pipeline_transition must not jump over a phase whose gate was never verified."""
@@ -313,6 +341,7 @@ class TestTransitionAdjacency:
 
         assert out["success"] is False
         assert "Cannot jump over 'qa'" in out["error"] and "status=pending" in out["error"]
+        assert "only a verified (done) or skipped phase" in out["error"]
         assert _pipelines["t-code"]["current_phase"] == "code-critic"
         assert _pipelines["t-code"]["phases"]["qa"]["status"] == "pending"
         assert _pipelines["t-code"]["phases"]["documentation"]["status"] == "pending"
@@ -344,6 +373,41 @@ class TestTransitionAdjacency:
 
         assert out["success"] is False and "Cannot jump over 'qa'" in out["error"]
         assert _pipelines["t-skip"]["current_phase"] == "code-critic"
+
+    @patch("hermes_mpm.pipeline._current_head", return_value="bbbb2222")
+    def test_transition_steps_over_verified_done_phase(self, mock_head):
+        """code-critic done, qa verified earlier via verify_gate -> documentation is allowed."""
+        _init_code("t-code", "code-critic")
+        _pipelines["t-code"]["phases"]["code-critic"]["status"] = "done"
+
+        with patch("hermes_mpm.pipeline._enforce_hard_gate", return_value=_gate_at("bbbb2222")):
+            out = json.loads(handle_verify_gate({"task_id": "t-code", "phase": "qa"}))
+        assert out["passed"] is True
+        assert _pipelines["t-code"]["current_phase"] == "code-critic"
+
+        out = json.loads(handle_transition({"task_id": "t-code", "phase": "documentation"}))
+
+        assert out["success"] is True and out["current_phase"] == "documentation"
+        assert _pipelines["t-code"]["phases"]["qa"]["status"] == "done"
+        assert mock_head.call_count == 1
+
+    @patch("hermes_mpm.pipeline._current_head", return_value="cccc3333")
+    def test_transition_over_done_phase_with_moved_head_is_refused(self, _mock_head):
+        """A stepped-over qa pass validated at another commit is refused like a
+        moved current phase."""
+        _init_code("t-code", "code-critic")
+        _pipelines["t-code"]["phases"]["code-critic"]["status"] = "done"
+        _record_pass("t-code", "bbbb2222")
+
+        out = json.loads(handle_transition({"task_id": "t-code", "phase": "documentation"}))
+
+        assert out["success"] is False
+        assert "qa was validated at bbbb2222 but HEAD is now cccc3333" in out["error"]
+        assert out["current_phase"] == "code-critic"
+        assert _pipelines["t-code"]["current_phase"] == "code-critic"
+        assert _pipelines["t-code"]["phases"]["qa"]["status"] == "active"
+        assert _pipelines["t-code"]["phases"]["documentation"]["status"] == "pending"
+        assert _gate_evidence(_pipelines["t-code"]["phases"]["qa"])[0]["head"] == "bbbb2222"
 
 
 class TestTransitionHeadBinding:
@@ -387,6 +451,39 @@ class TestTransitionHeadBinding:
 
         assert out["success"] is True
         mock_head.assert_not_called()
+
+    @patch("hermes_mpm.pipeline._enforce_hard_gate", return_value=_gate_at("bbbb2222"))
+    def test_verify_replaces_headless_gate_evidence(self, mock_gate):
+        """A headless gate entry would disable the HEAD-binding check: a pass
+        carrying a head replaces it."""
+        _init_code("t-code", "qa")
+        qa = _pipelines["t-code"]["phases"]["qa"]
+        qa["status"] = "done"
+        qa["evidence"].append(
+            {
+                "type": "test-suite",
+                "key": "no-mistakes-hard-gate",
+                "value": "gate says pass without a head",
+                "status": "pass",
+                "timestamp": 0,
+                "hard_gate": True,
+            }
+        )
+
+        out = json.loads(handle_verify_gate({"task_id": "t-code", "phase": "qa"}))
+
+        assert out["passed"] is True
+        assert qa["status"] == "done"
+        assert [(e["value"], e["head"]) for e in _gate_evidence(qa)] == [
+            ("gate says pass", "bbbb2222")
+        ]
+
+        with patch("hermes_mpm.pipeline._current_head", return_value="cccc3333"):
+            out = json.loads(handle_transition({"task_id": "t-code", "phase": "documentation"}))
+
+        assert out["success"] is False
+        assert "qa was validated at bbbb2222 but HEAD is now cccc3333" in out["error"]
+        assert qa["status"] == "active"
 
 
 class TestHardGateEvidenceReadOnly:

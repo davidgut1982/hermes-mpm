@@ -431,11 +431,11 @@ class TestHardGateEnforcement:
         assert result["passed"] is True
 
     @patch("hermes_mpm.pipeline._enforce_hard_gate")
-    def test_no_repo_path_skips_gate(self, mock_enforce):
-        """If no repo_path is set, the gate is skipped (returns None).
+    def test_no_repo_path_refuses_gate(self, mock_enforce):
+        """A code-layer qa gate with no repo_path fails closed — no self-reported fallback.
 
         pipeline_init refuses this combination; the pipeline is written directly
-        to exercise the self-reported-evidence fallback on its own.
+        to make sure verify_gate itself never falls back to the evidence.
         """
         with _pipelines_lock:
             _pipelines["no-repo"] = {
@@ -471,8 +471,20 @@ class TestHardGateEnforcement:
 
         result = json.loads(handle_verify_gate({"task_id": "no-repo", "phase": "qa"}))
 
-        # Falls back to self-reported evidence
-        assert result["passed"] is True
+        assert result["passed"] is False
+        assert result["bypassed"] is False
+        assert result["message"] == (
+            "HARD GATE UNAVAILABLE — code-layer change without repo_path; "
+            "the no-mistakes gate cannot run"
+        )
+        assert _pipelines["no-repo"]["phases"]["qa"]["status"] == "active"
+
+        # A stale 'done' cannot be transitioned on either: it is reopened.
+        _pipelines["no-repo"]["phases"]["qa"]["status"] = "done"
+        result = json.loads(handle_verify_gate({"task_id": "no-repo", "phase": "qa"}))
+
+        assert result["passed"] is False
+        assert _pipelines["no-repo"]["phases"]["qa"]["status"] == "active"
 
     def test_init_refuses_code_layer_without_repo_path(self):
         """A code-layer pipeline cannot be created without a repo — the hard gate needs one."""
