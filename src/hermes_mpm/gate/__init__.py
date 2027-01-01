@@ -3,13 +3,16 @@
 Why: Wires the gate into the two Hermes plugin seams (tool_request middleware +
 pre_tool_call hook) with a cross-lab startup guard so a reviewer from the same
 lab as the orchestrator can never quietly rubber-stamp its own family's output.
+This guard can be disabled via ``cross_lab_guard: false`` in the review_gate
+config block (explicitly allowing a same-lab reviewer).
 What: ``register_gate(ctx)`` reads config, derives orchestrator/reviewer labs,
 builds the adapter (in fail-closed-override mode if same-lab or if a seam fails
 to register), and registers the seams. ``derive_lab`` maps a model id to a
 vendor lab.
 Test: same lab -> block-all override; different lab -> normal; disabled -> no-op;
 seam registration failure -> fail-closed override; unknown orchestrator lab ->
-fail-closed + warning. State line emitted for every path (ACTIVE/DISABLED/FAILED).
+fail-closed + warning (both waived by ``cross_lab_guard: false``). State line
+emitted for every path (ACTIVE/DISABLED/FAILED).
 """
 
 from __future__ import annotations
@@ -31,6 +34,8 @@ __all__ = [
 ]
 
 # Provider/prefix -> canonical lab. Checked in order; first match wins.
+# Z.ai, Zhipu AI and GLM are ONE vendor: every spelling must resolve to the
+# same lab or a same-vendor reviewer slips past the cross-lab guard.
 _LAB_PREFIXES = (
     ("deepseek", "deepseek"),
     ("openai", "openai"),
@@ -42,8 +47,9 @@ _LAB_PREFIXES = (
     ("llama", "meta"),
     ("z.ai", "z.ai"),
     ("zai", "z.ai"),
-    ("glm", "zhipu"),
-    ("zhipu", "zhipu"),
+    ("z-ai", "z.ai"),
+    ("glm", "z.ai"),
+    ("zhipu", "z.ai"),
     ("qwen", "alibaba"),
     ("mistral", "mistral"),
     ("google", "google"),
@@ -56,7 +62,8 @@ def derive_lab(model: str) -> str:
 
     Why: The cross-lab guard compares orchestrator vs reviewer lab.
     What: Uses the provider prefix (before '/') first, then substring matches.
-    Test: deepseek/* -> deepseek; anthropic/* or claude-* -> anthropic; glm-* -> zhipu.
+    Test: deepseek/* -> deepseek; anthropic/* or claude-* -> anthropic;
+    z.ai/*, zai/*, z-ai/*, glm-* and zhipu/* -> z.ai.
     """
     if not model:
         return ""
@@ -97,8 +104,9 @@ def register_gate(ctx, *, raw_config: dict | None = None) -> None:
 
     Why: Wires the gate into the plugin seams with a cross-lab startup guard.
     What: Loads config; if disabled -> DISABLED (no-op, delegation flows); derives
-    labs; same lab OR unknown orchestrator lab OR any seam registration failure ->
-    fail-closed; always emits an explicit gate state line.
+    labs; same lab OR unknown orchestrator lab (each only while cross_lab_guard is
+    on) OR any seam registration failure -> fail-closed; always emits an explicit
+    gate state line.
     Test: see test_gate.py cross-lab cases and security findings tests.
 
     Seam registration contract (Finding 1):
@@ -147,23 +155,36 @@ def register_gate(ctx, *, raw_config: dict | None = None) -> None:
     fail_closed_override = False
     fail_closed_reason = ""
 
-    if same_lab:
+    if same_lab and cfg.cross_lab_guard:
         fail_closed_override = True
         fail_closed_reason = (
             f"cross-lab guard: orchestrator and reviewer share lab "
             f"'{orchestrator_lab}' — blocking all delegate_task"
         )
         logger.warning("hermes-mpm gate: %s", fail_closed_reason)
+    elif same_lab:
+        logger.warning(
+            "hermes-mpm gate: cross-lab guard DISABLED by config — "
+            "reviewer and orchestrator share lab '%s'",
+            orchestrator_lab,
+        )
 
     # LOW-1: if orchestrator lab cannot be determined, lab independence is
-    # unverifiable. Fail closed rather than run open without the guard.
+    # unverifiable. Fail closed rather than run open without the guard — unless
+    # the operator has waived the independence rule via cross_lab_guard=false.
     if not orchestrator_lab:
-        fail_closed_override = True
-        fail_closed_reason = (
-            "orchestrator lab unknown (tiers.main.model absent or unrecognised) "
-            "— cannot verify lab independence, blocking all delegate_task"
-        )
-        logger.warning("hermes-mpm gate: %s", fail_closed_reason)
+        if cfg.cross_lab_guard:
+            fail_closed_override = True
+            fail_closed_reason = (
+                "orchestrator lab unknown (tiers.main.model absent or unrecognised) "
+                "— cannot verify lab independence, blocking all delegate_task"
+            )
+            logger.warning("hermes-mpm gate: %s", fail_closed_reason)
+        else:
+            logger.warning(
+                "hermes-mpm gate: cross-lab guard disabled by config; "
+                "orchestrator lab unknown is tolerated"
+            )
 
     audit = AuditStore(cfg.audit_path)
     adapter = ReviewGateAdapter(
@@ -220,10 +241,11 @@ def register_gate(ctx, *, raw_config: dict | None = None) -> None:
     # summary so operators can SEE what was armed at a glance without reading config.
     logger.info(
         "review gate: ACTIVE (reviewer=%s lab=%s, orchestrator_lab=%s, "
-        "gated_tiers=%s, fail_closed=%s)",
+        "cross_lab_guard=%s, gated_tiers=%s, fail_closed=%s)",
         cfg.reviewer_model,
         reviewer_lab,
         orchestrator_lab or "(unknown)",
+        str(cfg.cross_lab_guard).lower(),
         cfg.gated_tiers,
         str(cfg.fail_closed).lower(),
     )

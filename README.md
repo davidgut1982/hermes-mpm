@@ -2,23 +2,29 @@
 
 Multi-agent profile management (MPM) plugin for [Hermes Agent](https://github.com/NousResearch/hermes-agent).
 
-**Status: v1 — capabilities live.** Tiered model routing, a parallel
-orchestrator, and deterministic intent fast-paths, all on top of the shipped
-profile set.
+**Targets hermes-agent v1.1** (tested against v1.1.1, unmodified). Specialist
+subagent routing, a parallel orchestrator, a review gate and run tracking on top
+of the shipped profile set. It does not support older Hermes releases.
 
 ## Capabilities
 
-- **Tiered model routing** (`routing.py`) — a pure-Python deterministic
-  classifier (zero extra LLM calls) decides a tier per inbound request and pins
-  that tier's model onto the gateway session before the agent is built. Cheap
-  models answer cheap requests; strong models answer hard ones.
+- **Subagent routing** (`__init__.py`, `stock.py`) — a `tool_request` middleware
+  reads each `delegate_task` goal and, when exactly one keyword profile matches
+  and a delegation option of that name is configured, sets `option` on the task.
 - **Parallel orchestrator** (`orchestrator.py`) — the `hermes_mpm_orchestrate`
   tool fans caller-supplied subtasks out to agent profiles **in parallel** via
   one batched `delegate_task` call (native ThreadPoolExecutor), instead of N
   serial delegations.
-- **Intent fast-paths** (`intent.py`) — weather / time / disk / service-status
-  phrasings are rewritten to deterministic slash commands (`/weather`, `/time`,
-  `/diskfree`, `/svcstatus`) that answer in-process — no LLM for those turns.
+- **Slash commands** (`intent.py`) — `/weather`, `/time`, `/diskfree` and
+  `/svcstatus` answer without a model. Plain-language messages go to the model.
+- **Lore grounding** (`lore_gate.py`) — a `pre_llm_call` hook searches the
+  Lore knowledge base (`lore-axi`) before every substantive turn on a platform
+  other than `cli`/`local`, and on every subagent turn, and injects the hits
+  as context. On by default; one `kb-search` plus up to `max_results` `kb-get`
+  network calls per uncached query (see `lore_gate.*` below).
+  `lore_gate.enabled: false` turns it off.
+- **Review gate** (`gate/`) — a fail-closed, independent reviewer for
+  high-impact `delegate_task` calls (see `review_gate.*` below).
 - **Profiles** (`profiles.py`) — ships the default set of 22 agent archetypes.
 - **Run tracking** (`runs_db.py`) — every subagent delegation (sync +
   async/background) is recorded to a durable SQLite DB so `hermes mpm runs` can
@@ -29,44 +35,58 @@ profile set.
   of tool-emitting turns that batched more than one call — from a durable
   SELECT/GROUP BY, not a fragile classifier.
 - **CLI** — `hermes mpm list-profiles`, `hermes mpm routing "<msg>"`
-  (dry-run classifier), `hermes mpm runs` (tracked-run table), and
-  `hermes mpm parallelism` (tool-call batch rate, overall + per-model).
+  (dry-run classifier), `hermes mpm gate-status` (static review-gate check:
+  labs, `cross_lab_guard`, exit 0 on OK/DISABLED), `hermes mpm runs`
+  (tracked-run table), and `hermes mpm parallelism` (tool-call batch rate,
+  overall + per-model).
 - **Dashboard panel** (`dashboard/`) — an "MPM Runs" tab for the Hermes
   dashboard that surfaces the same run history in the browser via a
   **read-only** API, so an operator can watch live/finished subagent runs
   without the CLI.
 
-## How routing steers the model
+## Requirements on v1.1
 
-On `pre_gateway_dispatch`, the routing handler:
+The plugin needs the `advanced-delegation` plugin, which provides
+`delegation.backend: model_map`. Without it `delegate_task` runs unchanged and
+`hermes_mpm_orchestrate` returns an error saying what is missing.
 
-1. classifies the request → `(grouping, tier)` (pure function `classify()`),
-2. resolves the tier's complete provider bundle
-   `{model, provider, api_key, base_url, api_mode}` from config + the
-   `OPENROUTER_API_KEY` env,
-3. writes that bundle into the gateway's `_session_model_overrides[session_key]`
-   (session key from `gateway._session_key_for_source(event.source)`),
-4. calls `gateway._evict_cached_agent(session_key)` so the next build uses it,
-5. returns `None` (never rewrites text).
+```yaml
+plugins:
+  enabled: [advanced-delegation, hermes_mpm]
 
-Because the bundle includes a real `api_key`, the gateway's
-`_resolve_session_agent_runtime` fast-path returns it directly — so a routed
-profile's model **supersedes** the profile's own pinned model
-(`profile_precedence: routing_wins`). Profiles not in `profile_tier_map` keep
-their own model (routing writes nothing for them).
+delegation:
+  backend: model_map
+  backends:
+    model_map:
+      options:                 # the only names the plugin will use
+        - name: engineer
+          description: Write, refactor and review code.
+          provider: openrouter
+          model: deepseek/deepseek-v4-pro
+          instructions: You are a software engineer. Verify before reporting.
+          toolsets: [file, terminal]
+```
 
-The routing handler respects an existing manual `/model` override (it never
-stomps an operator's explicit pin) and is opt-out on CLI by default.
+- A task with no `option` runs on the parent's model and tools, unless you set
+  `delegation.backends.model_map.default`.
+- A toolset name the host does not know is dropped without a warning.
+- If a matched option cannot start (its toolsets are not available to the
+  session, or its provider has no API key), the plugin leaves the call as it
+  was and logs a warning naming the option and the reason. If that option is
+  named on a task, or in `hermes_mpm_orchestrate`, the host refuses the task.
+  A child only gets toolsets the parent session has too.
+- An `option` outside `tasks` is ignored by the host; the plugin rewrites a
+  single-`goal` call into a one-entry `tasks` list when it routes it.
 
-## Decision precedence (highest first)
+## Differences from the pre-1.1 plugin
 
-1. explicit `/tier <name>` prefix
-2. platform rule — `cron` / low-urgency → `free_background`
-3. `profile_tier_map` (routing wins for listed profiles)
-4. complexity up-route — any complexity keyword → `strong`
-5. simplicity down-route — short + status/show/check/list (or "is X up?") →
-   `cheap_workhorse`
-6. default → `main`
+- The session's own model is never changed. v1.1 ignores a model returned by
+  `pre_llm_call`, so `follow_default_model: false` only logs a warning.
+  `hermes mpm routing` remains as a dry run of the classifier.
+- Messages are no longer answered before the model is called; v1.1 has no way to
+  do that from this hook. Use the slash commands.
+- Background delegation completions are not recognised by the per-turn hints
+  (also true of earlier releases).
 
 ## Install (into a Hermes venv)
 
@@ -74,72 +94,28 @@ stomps an operator's explicit pin) and is opt-out on CLI by default.
 pip install -e .
 ```
 
-Enable + configure in `config.yaml` (see the schema below). Confirm with
-`hermes plugins list` and `hermes mpm routing "is plex up?" --platform telegram`.
+Enable + configure in `config.yaml` (see the table below and
+`config.example.yaml`). Confirm with `hermes plugins list` and
+`hermes mpm routing "is plex up?" --platform telegram`.
 
-## Configuration schema (`hermes_mpm` block)
+## Configuration (`hermes_mpm` block)
 
-Also disable the core's built-in router so MPM is the single authority:
+See `config.example.yaml` for a complete example.
 
-```yaml
-smart_model_routing:
-  enabled: false
-
-hermes_mpm:
-  profile_precedence: routing_wins          # routing supersedes profile model
-
-  tiers:                                     # tier -> model
-    free_background:
-      model: "meta-llama/llama-3.3-70b-instruct:free"
-      fallbacks: ["openai/gpt-oss-120b:free", "qwen/qwen3-235b-a22b-2507"]
-    cheap_workhorse: { model: "qwen/qwen3-235b-a22b-2507" }
-    main:            { model: "deepseek/deepseek-v4-flash" }
-    strong:          { model: "deepseek/deepseek-v4-pro" }
-    max:             { model: "anthropic/claude-sonnet-4.6" }
-
-  profile_tier_map:                          # listed profiles get RE-ROUTED
-    describer: free_background
-    kb: free_background
-    memory: free_background
-    receipts: free_background
-    ocr: free_background
-    engineer: strong
-    debugger: strong
-    homelab: strong
-    mcp-builder: strong
-
-  bulk_profiles: [describer, kb, memory, receipts, ocr]
-
-  complexity_keywords:                       # any present -> strong (up-route)
-    [implement, debug, refactor, diagnose, migrate, architect, broken,
-     failing, design, optimize]
-  simple_keywords: [status, show, check, list]   # short + present -> cheap
-
-  thresholds:                                # simplicity down-route gate
-    max_chars: 600
-    max_words: 120
-
-  platforms:                                 # routing fires on these
-    cli:        { enabled: false }           # CLI opt-out by default
-    telegram:   { enabled: true }
-    api_server: { enabled: true }
-    cron:       { enabled: true }
-
-  openrouter:                                # provider creds for the override
-    provider: openrouter
-    base_url: "https://openrouter.ai/api/v1"
-    api_key_env: OPENROUTER_API_KEY          # secret read from env, never hardcoded
-
-  runs:                                      # run-tracking DB
-    retention_days: 30                       # purge ended runs older than this; <=0 disables
-```
-
-A working example lives at `config.example.yaml`.
+| Key | Purpose |
+|-----|---------|
+| `tiers.main.model` | The model your session runs on. The review gate needs it: with no value, **every `delegate_task` call is blocked** unless `review_gate.cross_lab_guard` is `false`; with a value from the reviewer's lab, blocked too under the same rule. |
+| `review_gate.*` | Independent reviewer for high-impact delegations. On by default. It may BLOCK the call or TIGHTEN it: each added constraint is appended (never a rewrite) to the dispatched task's `context`, or to its `goal` when `context` is empty, so the child receives it. It never grants tools or permissions. |
+| `review_gate.cross_lab_guard` | Default `true`: a reviewer from the same vendor lab as `tiers.main.model` — or an unknown `tiers.main.model` — forces fail-closed. Set `false` to allow a same-lab reviewer (e.g. z.ai GLM reviewing GLM) — you lose reviewer independence. |
+| `lore_gate.*` | Automatic Lore grounding before each substantive turn (all platforms except `cli`/`local`) and on every subagent turn: runs `lore-axi kb-search`, then up to `max_results` (default 5) `kb-get` calls — each a network call to the Lore service, together bounded by `total_timeout` — and injects up to `max_content_chars` (2400; `max_entry_chars` 800 each) as context. On by default; `enabled: false` turns it off. `skip_platforms` (default `[cli, local]`; `[]` grounds every platform, cli/local included), `min_query_length` (12), `search_timeout` 10s, `get_timeout` 5s, `total_timeout` 15s for search + gets, `negative_ttl` 60s (how long a miss or failed search is remembered before retrying). |
+| `runs.retention_days` | Run history kept (default 30; `<=0` keeps all). |
+| `tiers`, `profile_tier_map`, `platforms`, keyword lists | Used only by the `hermes mpm routing` dry run. |
 
 ## Orchestrate tool
 
 `hermes_mpm_orchestrate({goal, subtasks: [{profile, goal, context?}, ...]})`
-validates the subtasks (non-empty; each needs a known `profile` + `goal`), then
+validates the subtasks (non-empty; each needs a `goal` and a `profile` that is a
+configured delegation option), then
 runs each subtask through the review gate before dispatch — the internal fan-out
 bypasses the engine's `pre_tool_call` hook, so the tool applies the same verdict
 logic itself. Surviving subtasks go out in one batched `delegate_task` with
@@ -187,7 +163,7 @@ a `--limit` below 1 is rejected with a stderr error and exit code 2, rather than
 silently dumping an over-broad list.
 
 Retention defaults to 30 days; override it with `hermes_mpm.runs.retention_days`
-(see the configuration schema). It purges both ended runs and old `turn_batches`
+(see the configuration table). It purges both ended runs and old `turn_batches`
 rows past the cutoff. A non-positive value disables purging.
 
 ### Parallelism telemetry
@@ -231,16 +207,27 @@ This preserves the cross-process rule that only the gateway mutates run state.
 
 ```
 src/hermes_mpm/
-  __init__.py          register(ctx) hub; composes intent + routing into one hook
+  __init__.py          register(ctx) hub, hooks and the delegate_task injector
+  stock.py             asks the host which delegation options exist
   plugin.yaml          manifest (entry_point: register)
   profiles.py          loads data/profiles.default.yaml
-  routing.py           classify() + make_dispatch_handler() (tiered routing)
+  routing.py           classify() (used by the routing dry run)
   orchestrator.py      hermes_mpm_orchestrate (parallel fan-out)
-  intent.py            ported weather/time/disk/svc matchers + handler + commands
+  intent.py            the four slash commands
+  lore_gate.py         pre_llm_call Lore grounding hook (kb-search + kb-get)
+  gate/                fail-closed delegate_task review gate
+    __init__.py        register_gate() seam wiring + cross-lab guard
+    config.py          ReviewGateConfig / load_gate_config
+    adapter.py         hook + middleware callbacks, shared evaluate()
+    tiering.py         blast-radius tiers (trivial/standard/elevated/merge_adjacent)
+    verdict.py         fail-closed ALLOW/TIGHTEN/BLOCK parsing
+    tighten.py         append-only constraint application + tighten-only validation
+    reviewer.py        reviewer HTTP call
+    audit.py           redacting JSONL audit store
   weather_core.py      deterministic Open-Meteo core (vendored)
   cluster_ops_client.py bounded cluster-ops MCP client (vendored)
   runs_db.py           durable SQLite run-tracking + batch telemetry (init/record/sweep/query/purge)
-  cli.py               `hermes mpm` (list-profiles + routing dry-run + runs + parallelism)
+  cli.py               `hermes mpm` (list-profiles + routing dry-run + gate-status + runs + parallelism)
   dashboard/           "MPM Runs" dashboard panel
     manifest.json      panel manifest (tab, icon, entry/css/api wiring)
     plugin_api.py      read-only FastAPI router (/api/plugins/mpm-runs/)
@@ -251,8 +238,19 @@ src/hermes_mpm/
                        / test_gate / test_runs_db / test_runs_cli / test_runs_hooks
                        / test_turn_batches / test_parallelism_cli
                        / test_dashboard_plugin_api / test_leaf_batch_hint
-                       / test_axi_cheatsheet
+                       / test_axi_cheatsheet / test_contract_stock
+                       / test_contract_gate_cross_lab / test_contract_gate_tighten
+tests/
+  test_lore_gate.py    parsers, subprocess wrappers and the grounding handler
+  test_weather_core.py
 ```
+
+## Tests
+
+`pytest` runs the unit tests anywhere. `test_contract_stock.py` runs the plugin
+against an installed hermes-agent with only the model calls faked; it is skipped
+unless hermes-agent v1.1+ is importable and `advanced-delegation` is found
+(`$HERMES_HOME/plugins/`, or `HERMES_ADVANCED_DELEGATION_DIR`).
 
 > Note: `system_prompt_file` paths in the shipped profiles point at
 > `/opt/hermes/home/profiles/*.md`; making them portable is a later item.

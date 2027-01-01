@@ -38,7 +38,17 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, Query
 
-from hermes_mpm import runs_db
+try:
+    from hermes_mpm import runs_db
+except ModuleNotFoundError:  # directory plugin: the package is not importable by name
+    import importlib.util
+    from pathlib import Path
+
+    _spec = importlib.util.spec_from_file_location(
+        "hermes_mpm_runs_db", Path(__file__).resolve().parent.parent / "runs_db.py"
+    )
+    runs_db = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(runs_db)
 
 log = logging.getLogger(__name__)
 

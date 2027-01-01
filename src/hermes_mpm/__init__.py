@@ -22,7 +22,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import cli, intent, orchestrator, routing, runs_db
+from . import cli, intent, lore_gate, orchestrator, runs_db, stock
 from . import pipeline as mpm_pipeline
 
 logger = logging.getLogger("hermes_mpm")
@@ -527,70 +527,25 @@ def _maybe_run_startup_maintenance() -> None:
             _startup_maintenance_done = True
 
 
-def _make_pre_llm_call(cfg: dict):
-    """Compose intent (short-circuit) then routing (model swap) into one handler.
-
-    Why: The engine traverses ALL ``pre_llm_call`` results, but the two
-    capabilities have a strict precedence: a deterministic intent answer
-    (``{"final_response"}``) makes any model swap moot, so intent must win when it
-    matches. Composing them into one registered callback keeps that precedence
-    explicit and avoids relying on hook-ordering. Both surfaces (gateway/TUI/
-    dashboard) traverse pre_llm_call now, so this single handler unifies routing
-    across every surface — no separate pre_gateway_dispatch path, no
-    double-routing.
-    What: Returns ``handler(**kw)`` that first runs intent; if intent returns a
-    ``{"final_response"}`` it is returned immediately (turn short-circuits, no
-    LLM). Otherwise it returns routing's model bundle (or None to defer). Each
-    sub-handler swallows its own errors.
-    Test: weather text -> intent's {"final_response"}; "implement …" -> routing's
-    model bundle; unrelated short prose -> None or the default-tier bundle.
-    """
-    routing_handler = routing.make_pre_llm_call_handler(cfg)
-
-    def composed(**kw):
-        # Intent first: a deterministic answer short-circuits the turn, which
-        # makes any model swap irrelevant — so return it immediately.
-        try:
-            answer = intent.pre_llm_call(**kw)
-            if answer is not None:
-                return answer
-        except Exception as exc:  # never break the turn
-            logger.debug("hermes-mpm: intent pre_llm_call error (ignored): %s", exc)
-        # No intent match → let routing pick the tier's model bundle (or None).
-        try:
-            return routing_handler(**kw)
-        except Exception as exc:  # never break the turn
-            logger.debug("hermes-mpm: routing pre_llm_call error (ignored): %s", exc)
-            return None
-
-    composed.__name__ = "hermes_mpm_pre_llm_call"
-    return composed
-
-
 # Concise decomposition instruction injected as user-message context every turn.
 # Kept as a module constant so tests can read it without instantiating the hook.
 # Length target: <200 tokens. Do NOT add examples here — the SKILL.md has them.
 _DECOMPOSE_HINT: str = (
     "[MPM] You are an orchestrator. DELEGATE substantive work to the matching specialist"
     " via hermes_mpm_orchestrate instead of doing it inline -- each subtask names a"
-    " `profile` whose system prompt + tools load for that child. One specialist task ->"
-    " one subtask; several INDEPENDENT tasks -> batch them in ONE call for parallel"
-    " fan-out (max 5 concurrent). Route by profile: code/implement/refactor/audit->engineer;"
-    " diagnose failures or tracebacks->debugger; web/news/current/arxiv/fetch/extract->search;"
-    " our KB/notes/lore->kb; services/cluster/deploy->ops; proxmox/prometheus->homelab;"
+    " `profile`: a configured delegation option that sets the child's model, instructions"
+    " and toolsets. One specialist task -> one subtask; several INDEPENDENT tasks -> batch"
+    " them in ONE call for parallel fan-out. Route by profile: code/implement/refactor/audit->"
+    "engineer; diagnose failures or tracebacks->debugger; web/news/current/arxiv/fetch/extract->"
+    "search; our KB/notes/lore->kb; services/cluster/deploy->ops; proxmox/prometheus->homelab;"
     " file ops or OCR->files; email->mail; scheduling/calendar events->calendar;"
     " git/PRs->version-control; build an MCP server->mcp-builder."
-    " If you call delegate_task directly instead of hermes_mpm_orchestrate, you MUST"
-    " still set `profile` to the matching specialist using the same routing table above"
-    " (e.g. scheduling->calendar, code/refactor/audit->engineer, diagnose->debugger,"
-    " web/fetch/extract->search, our KB->kb, services/cluster->ops, email->mail,"
-    " documents/OCR->files, git/PR->version-control). IMPORTANT: for a leaf specialist"
-    " the delegate_task schema warns that 'a profile's system_prompt replaces the"
-    " child's prompt' -- this is EXPECTED and desired; the replacement is exactly how"
-    " the specialist's prompt and tools load. Only orchestrator children need the default"
-    " prompt. Never delegate substantive work without a profile."
-    " For a search subtask, put the actual query in its `context` so the child runs"
-    " tavily-axi on the live web, not training data."
+    " If you call delegate_task directly, set `option` on each entry of `tasks` to the"
+    " matching specialist. Only names offered by the tool's enum exist; if none fits, or"
+    " delegate_task offers no `option`, omit it. Otherwise never delegate substantive work"
+    " without one."
+    " For a search subtask, put the actual query in its `context` so the child searches"
+    " the live web with its own tools, not training data."
     " Handle inline ONLY when the turn is trivial conversation, a clarifying question,"
     " or reformatting content already in front of you -- or when the user explicitly"
     " says to do it yourself. When the user says 'do it'/'go ahead'/'lore it' about"
@@ -736,20 +691,19 @@ def _make_decompose_hint_hook():
 
 
 def _make_delegate_profile_injector():
-    """Return a tool_request middleware callback that injects a `profile` into delegate_task.
+    """Return a tool_request middleware callback that routes delegate_task by goal.
 
-    Why: The LLM rarely includes a profile when calling delegate_task directly, causing
-    children to run under a generic (profileless) context. This middleware conservatively
-    infers the best-matching specialist archetype from the goal text and stamps it on the
-    call -- but ONLY when exactly one profile matches (unambiguous). Zero or multiple
-    matches leave the call untouched so we never misroute.
-    What: Returns cb(tool_name, args, **kwargs) matching the tool_request middleware
-    contract. Returns {"args": mutated_args} when an unambiguous profile is injected,
-    None otherwise. Wraps the entire body in try/except so a middleware error can
-    never break tool execution.
-    Test: cb("delegate_task", {"goal": "please debug this traceback ..."}) ->
-    {"args": {... "profile": "debugger"}}; ambiguous goal -> None; already-set profile
-    -> None; wrong tool_name -> None.
+    Why: The LLM often omits ``option`` on direct delegate_task calls, so children
+    run on the parent's model and tools instead of a specialist's.
+    What: Returns cb(tool_name, args, **kwargs). When exactly one keyword profile
+    matches the goal AND the host has a model_map option of that name that it
+    can actually start, sets ``option`` on the task; a single-``goal`` call is
+    rewritten to a one-entry
+    ``tasks`` list, because stock reads ``option`` only there. Returns
+    {"args": new_args} on a change, else None.
+    Test: with option "engineer" configured, {"goal": "implement x"} ->
+    {"tasks": [{"goal": "implement x", "option": "engineer"}]}; unconfigured,
+    ambiguous, non-model_map and non-delegate_task calls -> None.
     """
     # High-precision keyword->profile map. Only very specific phrases per profile to
     # keep false-positive rate near zero. Conservative by design.
@@ -859,17 +813,7 @@ def _make_delegate_profile_injector():
         ],
     }
 
-    # FIX 4: Cache the known archetype set ONCE at factory-call time (not per
-    # invocation) to avoid a YAML load on every delegate_task. An empty set on
-    # failure makes the injector a safe no-op -- it will never match any profile.
-    try:
-        from . import profiles as _profiles_at_factory  # noqa: PLC0415
-
-        _known_archetypes: set[str] = set(_profiles_at_factory.list_archetypes())
-    except Exception:  # noqa: BLE001 - factory failure must not block plugin load
-        _known_archetypes = set()
-
-    def _infer_profile(text: str, known: set[str]) -> str | None:
+    def _infer_profile(text: str) -> str | None:
         """Return the one unambiguously-matching profile name, or None.
 
         Why: Conservative -- 0 or >1 matches return None so we never guess.
@@ -880,81 +824,90 @@ def _make_delegate_profile_injector():
         lowered = text.lower()
         matched: list[str] = []
         for profile_name, keywords in KEYWORD_PROFILE.items():
-            if profile_name not in known:
-                continue
             if any(kw in lowered for kw in keywords):
                 matched.append(profile_name)
         if len(matched) == 1:
             return matched[0]
         return None
 
-    def cb(tool_name: str, args: dict, **kwargs) -> dict | None:
-        """Middleware callback: inject an inferred profile into delegate_task args.
+    def _route(task: dict, options: list[str]) -> str | None:
+        """Return the configured option inferred from a task's goal and context."""
+        # strip() so a bare goal never gains a trailing space that matches a phrase keyword.
+        text = ((task.get("goal") or "") + " " + (task.get("context") or "")).strip()
+        inferred = _infer_profile(text)
+        logger.info("[MPM-INJECTOR] delegate_task seen: inferred=%r goal=%.80s", inferred, text)
+        return inferred if inferred in options else None
 
-        Why: Keeps children from running profileless when the LLM omits the profile.
-        What: Checks tool_name, examines args for existing profile coverage, infers
-        from goal text, mutates only on an unambiguous single match. Uses the
-        factory-time cached archetype set (Fix 4) so no YAML load on each call.
-        Test: See module-level test_delegate_profile_injector_* tests.
+    def _can_run(task: dict) -> bool:
+        """Return whether stock can start ``task``; warn with the reason if not."""
+        if reason := stock.route_error(task):
+            logger.warning(
+                "hermes-mpm: left delegate_task unrouted, option %r cannot run: %s",
+                task["option"], reason,
+            )
+            return False
+        return True
+
+    def _route_list(args: dict, tasks: list, options: list[str]) -> dict | None:
+        """Set ``option`` on each task that lacks one and has an unambiguous match."""
+        routed = []
+        changed = False
+        for task in tasks:
+            if isinstance(task, dict) and not str(task.get("option") or "").strip():
+                if option := _route(task, options):
+                    candidate = {**task, "option": option}
+                    if _can_run(candidate):
+                        task = candidate
+                        changed = True
+            routed.append(task)
+        return {"args": {**args, "tasks": routed}} if changed else None
+
+    def _route_single(args: dict, options: list[str]) -> dict | None:
+        """Rewrite a ``goal`` call to the list form so that ``option`` takes effect."""
+        goal = args.get("goal")
+        if not isinstance(goal, str) or not goal.strip():
+            return None
+        explicit = str(args.get("option") or "").strip()
+        if explicit and explicit not in options:
+            return None
+        option = explicit or _route(args, options)
+        if not option:
+            return None
+        task = {k: args[k] for k in ("goal", "context", "role") if args.get(k)}
+        task["option"] = option
+        if not stock.is_valid_task(task) or not _can_run(task):
+            return None
+        rest = {k: v for k, v in args.items() if k not in (*task, "goal", "context", "role")}
+        return {"args": {**rest, "tasks": [task]}}
+
+    def cb(tool_name: str, args: dict, **kwargs) -> dict | None:
+        """Middleware callback: route a delegate_task spawn call.
+
+        Why: Keeps children from running unrouted when the LLM omits ``option``.
+        What: Ignores other tools and control actions (list/steer/stop/continue),
+        then handles the list or single-goal form.
+        Test: {"action": "list", "goal": "implement x"} -> None.
         """
         try:
             if tool_name != "delegate_task":
                 return None
-
-            known = _known_archetypes  # factory-cached set (Fix 4)
-
-            # Handle tasks-list form: {tasks: [{profile, goal, ...}, ...]}
+            if str(args.get("action") or "").strip().lower() not in ("", "spawn"):
+                return None
+            options = stock.configured_options()
+            if not options:
+                return None
+            if args.get("profile"):  # the caller chose a specialist; do not second-guess
+                return None
             tasks = args.get("tasks")
-            if isinstance(tasks, list):
-                mutated = False
-                for task in tasks:
-                    if not isinstance(task, dict):
-                        continue
-                    existing = (task.get("profile") or "").strip()
-                    if existing:
-                        continue  # already set -- respect it
-                    # FIX 1: strip() so a bare single-word goal never introduces
-                    # an artificial trailing space that matches a phrase keyword.
-                    goal_text = (
-                        (task.get("goal") or "") + " " + (task.get("context") or "")
-                    ).strip()
-                    inferred = _infer_profile(goal_text, known)
-                    # [MPM-INJECTOR] diagnostic — logs every delegate_task seen
-                    logger.info(
-                        "[MPM-INJECTOR] delegate_task seen (tasks-list): "
-                        "existing_profile=%r inferred=%r goal=%.80s",
-                        existing or None,
-                        inferred,
-                        goal_text,
-                    )
-                    if inferred:
-                        task["profile"] = inferred
-                        mutated = True
-                return {"args": args} if mutated else None
-
-            # Handle single-goal form: {goal: "...", profile?: "..."}
-            existing_top = (args.get("profile") or "").strip()
-            if existing_top:
-                return None  # profile already set -- respect it
-            # FIX 1: strip() so a bare single-word goal (e.g. "deploy") never
-            # gets an artificial trailing space that matches "deploy to"/"deploy the".
-            goal_text = (
-                (args.get("goal") or "") + " " + (args.get("context") or "")
-            ).strip()
-            inferred = _infer_profile(goal_text, known)
-            # [MPM-INJECTOR] diagnostic — logs every delegate_task seen
-            logger.info(
-                "[MPM-INJECTOR] delegate_task seen (single-goal): "
-                "existing_profile=%r inferred=%r goal=%.80s",
-                existing_top or None,
-                inferred,
-                goal_text,
-            )
-            if inferred:
-                args["profile"] = inferred
-                return {"args": args}
-            return None
-        except Exception:  # noqa: BLE001 - middleware error must never break tool execution
+            if isinstance(tasks, list) and tasks:
+                if args.get("option"):  # likewise, though stock ignores it here
+                    return None
+                return _route_list(args, tasks, options)
+            if tasks:  # e.g. a JSON string; stock parses it, leave it alone
+                return None
+            return _route_single(args, options)
+        except Exception as exc:  # middleware error must never break tool execution
+            logger.debug("hermes-mpm: delegate_task injector error (ignored): %s", exc)
             return None
 
     return cb
@@ -1000,9 +953,9 @@ def register(ctx) -> None:
     Why: One hub so the host's PluginManager has a single register() to call;
     per-capability try/except keeps a single bad hook from failing the whole
     plugin on older cores.
-    What: Registers the ``mpm`` CLI command, the composed pre_llm_call
-    (intent short-circuit + cross-surface tier routing), the four intent slash
-    commands, the orchestrate tool (real parallel fan-out), and the PM skill.
+    What: Registers the ``mpm`` CLI command, the context-injecting pre_llm_call
+    hooks, the four slash commands, the delegate_task injector, the orchestrate
+    and pipeline tools, the review gate and the PM skill.
     Test: Run against a fake ctx and assert the CLI command, the
     pre_llm_call hook, the orchestrate tool, the skill, and the four
     intent commands were all registered.
@@ -1073,14 +1026,15 @@ def register(ctx) -> None:
     except Exception as exc:
         logger.warning("hermes-mpm: CLI command registration failed: %s", exc)
 
-    # 2) pre_llm_call — composed intent short-circuit + cross-surface tier routing.
-    #    Runs on every surface (gateway/TUI/dashboard); no pre_gateway_dispatch
-    #    handler is registered (the gateway also traverses pre_llm_call now, so a
-    #    second seam would double-route).
-    try:
-        ctx.register_hook("pre_llm_call", _make_pre_llm_call(cfg))
-    except Exception as exc:
-        logger.debug("hermes-mpm: pre_llm_call hook skipped: %s", exc)
+    # 2) Model routing. hermes v1.1 ignores a model bundle returned by
+    #    pre_llm_call, so no routing hook is registered; say so if it was asked for.
+    #    routing.make_pre_llm_call_handler is kept for a future engine that
+    #    honours bundles (covered by test_routing.py) and is not wired here.
+    if not cfg.get("follow_default_model", True):
+        logger.warning(
+            "hermes-mpm: follow_default_model: false has no effect on hermes v1.1; the "
+            "session keeps its own model. Route subagents with delegation.backend: model_map."
+        )
 
     # 2c) Decomposition hint — inject parallel fan-out guidance as user-message
     #     context on every turn. Registered as a SEPARATE hook (not merged into
@@ -1101,6 +1055,17 @@ def register(ctx) -> None:
         ctx.register_hook("pre_llm_call", _make_axi_cheatsheet_hook())
     except Exception as exc:
         logger.debug("hermes-mpm: AXI cheatsheet hook skipped: %s", exc)
+
+    # 2e) Lore Gate — automatic knowledge grounding. Before every LLM call,
+    #     searches Lore for relevant entries and injects them as context.
+    #     This makes knowledge grounding DETERMINISTIC (the system searches,
+    #     not the model choosing to search). Fires on both parent and subagent
+    #     turns — subagents are the biggest gap (they currently get zero Lore
+    #     context). Zero extra LLM calls; the search is a subprocess.
+    try:
+        ctx.register_hook("pre_llm_call", lore_gate.make_lore_gate_handler(cfg))
+    except Exception as exc:
+        logger.debug("hermes-mpm: lore gate hook skipped: %s", exc)
 
     # 2b) Intent slash commands the rewrites resolve to (no LLM).
     for _name, _handler, _desc, _hint in (
@@ -1159,7 +1124,7 @@ def register(ctx) -> None:
         ctx.register_tool(
             name=orchestrator.TOOL_NAME,
             toolset=orchestrator.TOOLSET_NAME,
-            schema=orchestrator.ORCHESTRATE_SCHEMA,
+            schema=orchestrator.schema_for(stock.settings_option_names()),
             handler=orchestrator.handle,
             description=(
                 "Fan out caller-supplied subtasks to agent profiles IN PARALLEL "
@@ -1251,6 +1216,6 @@ def register(ctx) -> None:
         logger.error("hermes-mpm: review gate registration failed: %s", exc)
 
     logger.info(
-        "hermes-mpm registered: mpm CLI + pre_llm_call (routing+intent) "
+        "hermes-mpm registered: mpm CLI + pre_llm_call (lore_gate) "
         "+ decompose_hint + axi_cheatsheet + orchestrate tool + skill"
     )

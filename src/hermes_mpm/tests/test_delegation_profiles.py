@@ -14,7 +14,19 @@ from __future__ import annotations
 import pytest
 
 import hermes_mpm
-from hermes_mpm import orchestrator, profiles
+from hermes_mpm import orchestrator, profiles, stock
+
+
+@pytest.fixture(autouse=True)
+def every_archetype_configured(monkeypatch):
+    """Stand in for the host: every bundled archetype is a configured option.
+
+    The host-backed behavior is covered by test_contract_stock.py.
+    """
+    monkeypatch.setattr(stock, "configured_options", profiles.list_archetypes)
+    monkeypatch.setattr(stock, "is_valid_task", lambda task: True)
+    monkeypatch.setattr(stock, "route_error", lambda task: None)
+
 
 # ── EDIT 1: ORCHESTRATE_SCHEMA steering ─────────────────────────────────────
 
@@ -236,7 +248,7 @@ def test_injector_injects_debugger_for_traceback_goal(injector):
 
     Why: 'debug' and 'traceback' are high-precision signals for the debugger profile.
     What: goal containing 'debug this traceback' -> inferred profile 'debugger'.
-    Test: assert result is not None and result['args']['profile'] == 'debugger'.
+    Test: assert result is not None and result['args']['tasks'][0]['option'] == 'debugger'.
     """
     result = injector(
         "delegate_task",
@@ -245,7 +257,7 @@ def test_injector_injects_debugger_for_traceback_goal(injector):
     assert result is not None, (
         "injector must inject 'debugger' profile for traceback goal"
     )
-    assert result["args"]["profile"] == "debugger", (
+    assert result["args"]["tasks"][0]["option"] == "debugger", (
         f"expected profile='debugger', got {result['args'].get('profile')!r}"
     )
 
@@ -285,7 +297,7 @@ def test_injector_tasks_list_injects_ops_for_service_goal(injector):
     assert result is not None, (
         "injector must inject 'ops' profile for service/cluster task"
     )
-    assert result["args"]["tasks"][0]["profile"] == "ops", (
+    assert result["args"]["tasks"][0]["option"] == "ops", (
         f"expected task profile='ops', got {result['args']['tasks'][0].get('profile')!r}"
     )
 
@@ -300,7 +312,7 @@ def test_injector_tasks_list_leaves_existing_profile_unchanged(injector):
     """
     args = {
         "tasks": [
-            {"goal": "implement the feature", "profile": "engineer"},
+            {"goal": "implement the feature", "option": "engineer"},
             {"goal": "debug this traceback"},
         ]
     }
@@ -309,11 +321,11 @@ def test_injector_tasks_list_leaves_existing_profile_unchanged(injector):
         "injector must mutate the profileless task and return non-None"
     )
     tasks = result["args"]["tasks"]
-    assert tasks[0]["profile"] == "engineer", (
-        f"pre-set profile 'engineer' must be preserved, got {tasks[0].get('profile')!r}"
+    assert tasks[0]["option"] == "engineer", (
+        f"pre-set profile 'engineer' must be preserved, got {tasks[0].get('option')!r}"
     )
-    assert tasks[1]["profile"] == "debugger", (
-        f"profileless traceback task must get 'debugger', got {tasks[1].get('profile')!r}"
+    assert tasks[1]["option"] == "debugger", (
+        f"profileless traceback task must get 'debugger', got {tasks[1].get('option')!r}"
     )
 
 
@@ -369,7 +381,7 @@ def test_injector_real_deploy_injects_ops(injector):
     assert result is not None, (
         "real deploy goal ('deploy the gateway to the cluster') must inject 'ops' profile"
     )
-    assert result["args"]["profile"] == "ops", (
+    assert result["args"]["tasks"][0]["option"] == "ops", (
         f"expected profile='ops', got {result['args'].get('profile')!r}"
     )
 
@@ -407,6 +419,6 @@ def test_injector_latest_news_injects_search(injector):
     assert result is not None, (
         "real search goal ('latest news on AI regulation') must inject 'search' profile"
     )
-    assert result["args"]["profile"] == "search", (
+    assert result["args"]["tasks"][0]["option"] == "search", (
         f"expected profile='search', got {result['args'].get('profile')!r}"
     )

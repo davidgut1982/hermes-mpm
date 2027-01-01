@@ -368,7 +368,8 @@ def _gate_status_handler(raw_config: dict) -> int:
     state + static validation without running the gate or touching any live seams.
     What: Loads ReviewGateConfig from raw_config; derives orchestrator and reviewer
     labs; prints a summary including seam names; exits 0 on OK or DISABLED, non-zero
-    on misconfiguration (same-lab reviewer → would fail-closed on arm).
+    on misconfiguration (same-lab reviewer or unknown orchestrator lab → would
+    fail-closed on arm, unless cross_lab_guard is false).
     Test: cross-lab config -> OK + exit 0; same-lab -> WARN + non-zero;
     enabled=False -> DISABLED + exit 0. All tested in test_gate.py.
     """
@@ -391,13 +392,21 @@ def _gate_status_handler(raw_config: dict) -> int:
     orchestrator_lab = derive_lab(cfg.orchestrator_model)
     reviewer_lab = derive_lab(cfg.reviewer_model)
     same_lab = bool(orchestrator_lab) and bool(reviewer_lab) and orchestrator_lab == reviewer_lab
-    cross_lab_note = (
-        "SAME (would fail-closed on arm)"
-        if same_lab
-        else "independent"
-        if (orchestrator_lab and reviewer_lab)
-        else f"UNKNOWN (orchestrator_lab={orchestrator_lab!r} — would fail-closed on arm)"
-    )
+    guard = cfg.cross_lab_guard
+    if same_lab:
+        cross_lab_note = (
+            "SAME (would fail-closed on arm)" if guard else "SAME (allowed: cross_lab_guard=false)"
+        )
+    elif orchestrator_lab and reviewer_lab:
+        cross_lab_note = "independent"
+    elif guard:
+        cross_lab_note = (
+            f"UNKNOWN (orchestrator_lab={orchestrator_lab!r} — would fail-closed on arm)"
+        )
+    else:
+        cross_lab_note = (
+            f"UNKNOWN (orchestrator_lab={orchestrator_lab!r} — tolerated: cross_lab_guard=false)"
+        )
 
     orch_lab_str = orchestrator_lab or "(unknown)"
     rev_lab_str = reviewer_lab or "(unknown)"
@@ -406,6 +415,7 @@ def _gate_status_handler(raw_config: dict) -> int:
     print(f"  reviewer:         {cfg.reviewer_model}  (lab={rev_lab_str})")
     print(f"  orchestrator:     {orch_model_str}  (lab={orch_lab_str})")
     print(f"  lab relationship: {cross_lab_note}")
+    print(f"  cross_lab_guard:  {str(guard).lower()}")
     print(f"  gated_tiers:      {cfg.gated_tiers}")
     print(f"  fail_closed:      {str(cfg.fail_closed).lower()}")
     print(f"  audit_path:       {cfg.audit_path}")
@@ -413,16 +423,20 @@ def _gate_status_handler(raw_config: dict) -> int:
     print(f"                    {_SEAM_MIDDLEWARE} (middleware, tighten-only path)")
     print("  note: seams must exist in the running core to arm")
 
-    if same_lab:
+    if same_lab and guard:
         print(
             f"gate config: WARN (reviewer lab == orchestrator lab "
             f"'{orchestrator_lab}' — would fail-closed)"
         )
         return 1
 
-    if not orchestrator_lab:
+    if not orchestrator_lab and guard:
         print("gate config: WARN (orchestrator lab unknown — would fail-closed on arm)")
         return 1
+
+    if same_lab or not orchestrator_lab:
+        print("gate config: OK (cross_lab_guard=false — lab independence waived by config)")
+        return 0
 
     print("gate config: OK (independent reviewer, will arm)")
     return 0

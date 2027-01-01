@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from typing import Literal
 
+from .tighten import coerce_tasks
+
 BlastRadius = Literal["trivial", "standard", "elevated", "merge_adjacent"]
 
 # Keywords that escalate to `elevated` — destructive, privileged, or prod-touching.
@@ -54,13 +56,14 @@ def classify_blast_radius(tool_name: str, args: dict) -> BlastRadius:
 
     Why: Gate cost control — cheap deterministic tiering before any reviewer call.
     What: For delegate_task, a multi-task batch is ``merge_adjacent``; otherwise
-    classify by the goal's keywords (elevated > trivial > standard). Non-delegate
-    tools default to ``standard``.
+    classify by the goal's keywords (elevated > trivial > standard). A batch is
+    a ``tasks`` list or a JSON-array string (which stock recovers into a batch),
+    so both tier identically. Non-delegate tools default to ``standard``.
     Test: see test_gate.py tiering cases.
     """
     args = args or {}
-    tasks = args.get("tasks")
-    if isinstance(tasks, list) and tasks:
+    tasks = coerce_tasks(args.get("tasks"))
+    if tasks:
         if len(tasks) > 1:
             return "merge_adjacent"
         # Single-element batch: classify by that task's goal.

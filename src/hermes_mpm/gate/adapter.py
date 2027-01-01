@@ -8,7 +8,8 @@ single choke point worth gating. Two seams cover both decision paths: the
 ``pre_tool_call`` hook applies the BLOCK path (returns an error message).
 What: Filters to delegate_task only; tiers each call; reviews gated tiers once
 per tool_call_id (memoized); enforces tighten-only; audits every decision. Batch
-calls (tasks=[...]) review each task and block the whole call if any task blocks.
+calls (tasks=[...], or a JSON-array string stock recovers into a batch) review
+each task and block the whole call if any task blocks.
 Test: memoization (1 reviewer call across both seams); no-op on non-delegate;
 batch reviews each task; fail-closed override blocks all.
 """
@@ -21,7 +22,7 @@ from .audit import AuditStore
 from .config import ReviewGateConfig
 from .reviewer import ReviewerConfig, build_prompt, call_reviewer
 from .tiering import classify_blast_radius
-from .tighten import validate_tighten
+from .tighten import apply_constraints, coerce_tasks, validate_tighten
 from .verdict import Verdict, parse_verdict
 
 logger = logging.getLogger("hermes_mpm.gate")
@@ -64,7 +65,9 @@ class ReviewGateAdapter:
 
         verdict = self._get_or_review(tool_call_id, tool_name, args)
         if verdict.decision == "tighten" and verdict.added_constraints:
-            tightened = self._apply_constraints(args, verdict.added_constraints)
+            tightened = apply_constraints(
+                args, verdict.added_constraints, verdict.per_task_constraints
+            )
             ok, _reason = validate_tighten(args, tightened)
             if ok:
                 return {"args": tightened}
@@ -147,9 +150,14 @@ class ReviewGateAdapter:
             self._record(tool_call_id, tool_name, args, blast, verdict)
             return verdict
 
-        tasks = args.get("tasks")
-        if isinstance(tasks, list) and tasks:
-            verdict = self._review_batch(tasks)
+        tasks = coerce_tasks(args.get("tasks"))
+        if tasks:
+            # Fields beside ``tasks`` (images, output_schema, ...) can reach the
+            # child too, so every task is reviewed together with them. A batch
+            # may arrive as a JSON-array string; it is reviewed per task like a
+            # list batch, since that is what stock dispatches.
+            shared = {k: v for k, v in args.items() if k != "tasks"}
+            verdict = self._review_batch(tasks, shared)
         else:
             verdict = self._review_one(args)
 
@@ -165,15 +173,29 @@ class ReviewGateAdapter:
             logger.warning("hermes-mpm gate: reviewer call failed: %s", exc)
             return parse_verdict(None, error=str(exc))
 
-    def _review_batch(self, tasks: list) -> Verdict:
-        """Review each task independently; any block -> whole call blocks."""
+    def _review_batch(self, tasks: list, shared: dict) -> Verdict:
+        """Review each task independently; any block -> whole call blocks.
+
+        Why: A constraint written for one task must not reach its siblings, so
+        the TIGHTEN verdict keeps each task's constraints index-aligned in
+        ``per_task_constraints`` while ``added_constraints`` stays flat for the
+        audit.
+        What: per_task_constraints[i] is task i's own added constraints (empty
+        for an allow/block task).
+        Test: two tasks with different reviewer constraints -> each dispatched
+        task carries only its own; an allowed task is left untouched.
+        """
         all_constraints: list[str] = []
+        per_task: list[list[str]] = []
         block_reasons: list[str] = []
         saw_tighten = False
 
         for task in tasks:
             task_args = task if isinstance(task, dict) else {"goal": str(task)}
+            task_args = {**shared, **task_args}
             v = self._review_one(task_args)
+            own = list(v.added_constraints) if v.decision == "tighten" else []
+            per_task.append(own)
             if v.decision == "block":
                 block_reasons.append(v.reason)
             elif v.decision == "tighten":
@@ -187,18 +209,11 @@ class ReviewGateAdapter:
                 decision="tighten",
                 added_constraints=all_constraints,
                 reason="reviewer added constraints (batch)",
+                per_task_constraints=per_task,
             )
         return Verdict(decision="allow", added_constraints=[], reason="")
 
-    # ── helpers ─────────────────────────────────────────────────────────────
-
-    @staticmethod
-    def _apply_constraints(args: dict, constraints: list[str]) -> dict:
-        """Append reviewer constraints to a copy of args (never mutate in place)."""
-        tightened = dict(args)
-        existing = list(tightened.get("gate_constraints") or [])
-        tightened["gate_constraints"] = existing + list(constraints)
-        return tightened
+    # ── helpers ──────────────────────────────────────────────────────────────
 
     def _record(
         self, tool_call_id, tool_name: str, args: dict, blast: str, verdict: Verdict

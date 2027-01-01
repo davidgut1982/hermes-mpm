@@ -8,6 +8,12 @@
 > curated patch set + this plugin). **Plugin-only changes are free; engine-touching
 > changes cost a carry-forward patch** (see `/opt/hermes/home/.hermes/CARRY_FORWARD.md`).
 > Prefer plugin-only wins; weigh engine changes against upgrade friction.
+>
+> **Status note (hermes-agent v1.1 port):** the baseline below describes the
+> pre-1.1 plugin. On v1.1 the classifier no longer changes the session's model
+> (`hermes mpm routing` is a dry run) and `intent.py` holds only the four slash
+> commands, so the tier-remap, MoA-bundle and fast-path-expansion items no
+> longer reach the model. See README, "Differences from the pre-1.1 plugin".
 
 ## Current state (baseline, measured)
 

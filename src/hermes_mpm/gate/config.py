@@ -18,6 +18,11 @@ from pathlib import Path
 class ReviewGateConfig:
     enabled: bool = True
     fail_closed: bool = True
+    # Cross-lab guard: when True (default), a reviewer from the same vendor lab
+    # as the orchestrator forces fail-closed. Set False to explicitly allow a
+    # same-lab reviewer (e.g. z.ai GLM reviewing GLM) — you lose reviewer
+    # independence.
+    cross_lab_guard: bool = True
     gated_tiers: list[str] = field(
         default_factory=lambda: ["elevated", "merge_adjacent"]
     )
@@ -74,6 +79,8 @@ def load_gate_config(raw_config: dict) -> ReviewGateConfig:
         cfg.enabled = bool(block["enabled"])
     if "fail_closed" in block:
         cfg.fail_closed = bool(block["fail_closed"])
+    if "cross_lab_guard" in block:
+        cfg.cross_lab_guard = bool(block["cross_lab_guard"])
     if isinstance(block.get("gated_tiers"), list):
         cfg.gated_tiers = [str(t) for t in block["gated_tiers"]]
     if block.get("audit_path"):

@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import threading
 import time
 from typing import Any, Dict
@@ -70,13 +69,18 @@ def _phase_index(phase: str) -> int:
 
 INIT_SCHEMA: Dict[str, Any] = {
     "name": "pipeline_init",
-    "description": "Initialize a new pipeline run for a bug fix or feature. Sets up state tracking and resets any prior run for the same task_id.",
+    "description": (
+        "Initialize a new pipeline run for a bug fix or feature. Sets up state tracking "
+        "and resets any prior run for the same task_id."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
             "task_id": {
                 "type": "string",
-                "description": "Unique identifier for this pipeline run (e.g., issue number or UUID).",
+                "description": (
+                    "Unique identifier for this pipeline run (e.g., issue number or UUID)."
+                ),
             },
             "description": {
                 "type": "string",
@@ -85,16 +89,25 @@ INIT_SCHEMA: Dict[str, Any] = {
             "skip_phases": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Optional list of phase names to skip (e.g. ['research'] when requirements are clear).",
+                "description": (
+                    "Optional list of phase names to skip "
+                    "(e.g. ['research'] when requirements are clear)."
+                ),
             },
             "change_layer": {
                 "type": "string",
                 "enum": ["code", "config", "prompt", "skill"],
-                "description": "The layer being modified. 'code' triggers no-mistakes hard gate enforcement at the qa phase. Other layers use self-reported evidence.",
+                "description": (
+                    "The layer being modified. 'code' triggers no-mistakes hard gate "
+                    "enforcement at the qa phase. Other layers use self-reported evidence."
+                ),
             },
             "repo_path": {
                 "type": "string",
-                "description": "Absolute path to the git repository for no-mistakes hard gate. Required for code-layer changes.",
+                "description": (
+                    "Absolute path to the git repository for no-mistakes hard gate. "
+                    "Required for code-layer changes."
+                ),
             },
         },
         "required": ["task_id", "description"],
@@ -103,7 +116,10 @@ INIT_SCHEMA: Dict[str, Any] = {
 
 TRANSITION_SCHEMA: Dict[str, Any] = {
     "name": "pipeline_transition",
-    "description": "Transition the pipeline to the next phase. Validates that the current phase's gate has passed before allowing the move.",
+    "description": (
+        "Transition the pipeline to the next phase. Validates that the current phase's "
+        "gate has passed before allowing the move."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
@@ -123,7 +139,10 @@ TRANSITION_SCHEMA: Dict[str, Any] = {
 
 RECORD_EVIDENCE_SCHEMA: Dict[str, Any] = {
     "name": "pipeline_record_evidence",
-    "description": "Record evidence at the current pipeline phase gate. Evidence is used to verify that a gate passes before transitioning to the next phase.",
+    "description": (
+        "Record evidence at the current pipeline phase gate. Evidence is used to verify "
+        "that a gate passes before transitioning to the next phase."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
@@ -153,7 +172,9 @@ RECORD_EVIDENCE_SCHEMA: Dict[str, Any] = {
             },
             "key": {
                 "type": "string",
-                "description": "Short identifier for this evidence (e.g. 'auth-service', 'lint-pass').",
+                "description": (
+                    "Short identifier for this evidence (e.g. 'auth-service', 'lint-pass')."
+                ),
             },
             "value": {
                 "type": "string",
@@ -171,7 +192,10 @@ RECORD_EVIDENCE_SCHEMA: Dict[str, Any] = {
 
 VERIFY_GATE_SCHEMA: Dict[str, Any] = {
     "name": "pipeline_verify_gate",
-    "description": "Verify whether all conditions for the current phase's gate have been met. Returns pass/fail with details on missing evidence.",
+    "description": (
+        "Verify whether all conditions for the current phase's gate have been met. "
+        "Returns pass/fail with details on missing evidence."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
@@ -191,7 +215,10 @@ VERIFY_GATE_SCHEMA: Dict[str, Any] = {
 
 STATUS_SCHEMA: Dict[str, Any] = {
     "name": "pipeline_status",
-    "description": "Show the current pipeline state: which phase is active, which gates have passed, and evidence summary.",
+    "description": (
+        "Show the current pipeline state: which phase is active, which gates have passed, "
+        "and evidence summary."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
@@ -205,7 +232,10 @@ STATUS_SCHEMA: Dict[str, Any] = {
 
 RECOVER_SCHEMA: Dict[str, Any] = {
     "name": "pipeline_recover",
-    "description": "Handle a pipeline failure by retrying, skipping the failed phase, or escalating to the user.",
+    "description": (
+        "Handle a pipeline failure by retrying, skipping the failed phase, "
+        "or escalating to the user."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
@@ -216,7 +246,10 @@ RECOVER_SCHEMA: Dict[str, Any] = {
             "strategy": {
                 "type": "string",
                 "enum": ["retry", "skip", "escalate"],
-                "description": "retry = re-run the current phase, skip = skip this phase and proceed, escalate = surface to user.",
+                "description": (
+                    "retry = re-run the current phase, skip = skip this phase and proceed, "
+                    "escalate = surface to user."
+                ),
             },
             "error_message": {
                 "type": "string",
@@ -328,7 +361,10 @@ def handle_transition(args: Dict[str, Any], **_ctx: Any) -> str:
             return json.dumps(
                 {
                     "success": False,
-                    "error": f"Cannot transition from '{current}' to '{target}': current phase gate not passed. Verify the gate first.",
+                    "error": (
+                        f"Cannot transition from '{current}' to '{target}': "
+                        "current phase gate not passed. Verify the gate first."
+                    ),
                     "current_phase": current,
                 }
             )
@@ -513,7 +549,10 @@ def handle_verify_gate(args: Dict[str, Any], **_ctx: Any) -> str:
                 "passed": all_pass,
                 "message": "All evidence checks passed"
                 if all_pass
-                else f"{len(failed_items)} failed, {len(pending)} pending, {len(passed_items)} passed",
+                else (
+                    f"{len(failed_items)} failed, {len(pending)} pending, "
+                    f"{len(passed_items)} passed"
+                ),
                 "evidence_count": len(evidence),
                 "passed_count": len(passed_items),
                 "failed_count": len(failed_items),
@@ -564,7 +603,6 @@ def handle_recover(args: Dict[str, Any], **_ctx: Any) -> str:
     """Handle a pipeline failure."""
     task_id = args["task_id"]
     strategy = args["strategy"]
-    error_message = args.get("error_message", "")
 
     with _pipelines_lock:
         pipeline = _pipelines.get(task_id)

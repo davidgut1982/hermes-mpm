@@ -21,14 +21,16 @@ and assert the payload shape). See test_orchestrator.py.
 from __future__ import annotations
 
 import contextvars
+import copy
 import hashlib
 import json
 import logging
 import time
 from typing import Any, Dict, List, Optional
 
-from . import profiles
+from . import profiles, stock
 from .gate import adapter as gate_adapter
+from .gate.tighten import apply_constraints
 
 logger = logging.getLogger("hermes_mpm.orchestrator")
 
@@ -127,13 +129,13 @@ ORCHESTRATE_SCHEMA: Dict[str, Any] = {
     # or the model sees an empty schema and refuses to call the tool.
     "name": TOOL_NAME,
     "description": (
-        "Delegate work to a specialist agent (archetype). Use this for ANY substantive task"
+        "Delegate work to a specialist agent. Use this for ANY substantive task"
         " -- research, code, ops, KB lookups, web search, files, mail, calendar, debugging"
-        " -- instead of doing it inline. Each subtask names a `profile`: the specialist"
-        " whose system prompt + tools are loaded for that child. Supply ONE subtask to"
-        " delegate a single specialist task, or 2+ INDEPENDENT subtasks to run them in"
-        " parallel (native ThreadPoolExecutor; total elapsed = about max(child_time))."
-        " Always pick the closest profile from the enum."
+        " -- instead of doing it inline. Each subtask names a `profile`: a configured"
+        " delegation option, which sets the model, instructions and toolsets that child"
+        " runs with. Supply ONE subtask to delegate a single specialist task, or 2+"
+        " INDEPENDENT subtasks to run them in parallel (total elapsed = about"
+        " max(child_time)). Always pick the closest profile from the enum."
     ),
     "parameters": {
         "type": "object",
@@ -155,15 +157,12 @@ ORCHESTRATE_SCHEMA: Dict[str, Any] = {
                         "profile": {
                             "type": "string",
                             "description": (
-                                "The specialist archetype for this subtask. Pick the closest:"
-                                " engineer=code/implement/refactor; debugger=diagnose"
-                                " failures/tracebacks; search=web/news/current/arxiv;"
-                                " kb=our knowledge base/notes/lore; ops=services/cluster/deploy;"
-                                " homelab=proxmox/prometheus; files=file ops/OCR;"
-                                " documents=document extraction; mail=email;"
-                                " calendar=scheduling; memory=recall;"
-                                " version-control=git/PRs; mcp-builder=build MCP servers;"
-                                " weather; receipts; dealfinder."
+                                "The configured delegation option for this subtask."
+                                " Pick the closest: engineer=code/implement/refactor;"
+                                " debugger=diagnose failures; search=web/news/current;"
+                                " kb=our knowledge base; ops=services/cluster/deploy;"
+                                " files=file ops/OCR; mail=email; calendar=scheduling."
+                                " Only names in the enum exist on this install."
                             ),
                         },
                         "goal": {
@@ -204,6 +203,24 @@ except Exception as exc:  # noqa: BLE001 - never let schema enrichment break imp
     logger.debug("hermes_mpm.orchestrator: profile enum population failed: %s", exc)
 
 
+def schema_for(options: List[str]) -> Dict[str, Any]:
+    """Return ORCHESTRATE_SCHEMA with ``profile`` limited to this install's options.
+
+    Why: the bundled archetype list offers names stock would refuse and omits
+    names the user added.
+    What: a copy whose profile enum is ``options``; the module constant is
+    returned unchanged when there are none.
+    Test: schema_for(["a"]) has enum ["a"] and leaves ORCHESTRATE_SCHEMA alone.
+    """
+    if not options:
+        return ORCHESTRATE_SCHEMA
+    schema = copy.deepcopy(ORCHESTRATE_SCHEMA)
+    schema["parameters"]["properties"]["subtasks"]["items"]["properties"]["profile"]["enum"] = (
+        list(options)
+    )
+    return schema
+
+
 def set_ctx(ctx) -> None:
     """Capture the plugin context so the tool handler can dispatch_tool.
 
@@ -222,7 +239,7 @@ def _validate(args: Dict[str, Any]) -> Optional[str]:
 
     Why: Fail fast with a clear message before spending any delegation.
     What: Requires a non-empty ``goal`` and a non-empty ``subtasks`` list where
-    every item has a ``profile`` (known archetype) and a ``goal``.
+    every item has a ``profile`` (configured delegation option) and a ``goal``.
     Test: empty subtasks -> message; unknown profile -> message naming it; valid
     -> None.
     """
@@ -234,7 +251,13 @@ def _validate(args: Dict[str, Any]) -> Optional[str]:
     if not isinstance(subtasks, list) or not subtasks:
         return "subtasks must be a non-empty list"
 
-    known = set(profiles.list_archetypes())
+    options = stock.configured_options()
+    if not options:
+        return (
+            "hermes_mpm_orchestrate needs `delegation.backend: model_map` with options "
+            "under delegation.backends.model_map.options (provided by the "
+            "advanced-delegation plugin). Use delegate_task instead."
+        )
     for i, st in enumerate(subtasks):
         if not isinstance(st, dict):
             return f"subtasks[{i}] must be an object"
@@ -244,8 +267,12 @@ def _validate(args: Dict[str, Any]) -> Optional[str]:
             return f"subtasks[{i}] missing 'profile'"
         if not sub_goal:
             return f"subtasks[{i}] missing 'goal'"
-        if prof not in known:
-            return f"subtasks[{i}] unknown profile '{prof}'"
+        if prof not in options:
+            return (
+                f"subtasks[{i}] profile '{prof}' is not a configured delegation option. "
+                f"Configured: {', '.join(options)}. Pick one, or add '{prof}' to "
+                "delegation.backends.model_map.options."
+            )
     return None
 
 
@@ -262,7 +289,7 @@ def _build_tasks(subtasks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     tasks: List[Dict[str, Any]] = []
     for st in subtasks:
         task: Dict[str, Any] = {
-            "profile": st["profile"].strip(),
+            "option": st["profile"].strip(),  # model_map delegation backend
             "goal": st["goal"].strip(),
             "role": LEAF_ROLE,
         }
@@ -284,11 +311,15 @@ def _gate_tasks(
     — the SAME verdict logic the hook uses — so a subtask the gate would block is
     blocked here too.
     What: For each task, calls evaluate("delegate_task", {single-task batch}); a
-    BLOCK verdict drops the task into ``blocked`` (with the reason), otherwise it
-    is kept. Returns (allowed, blocked). The gate degrades to allow when no gate
+    BLOCK verdict drops the task into ``blocked`` (with the reason); a TIGHTEN
+    verdict with constraints rewrites the task (append-only, via
+    ``tighten.apply_constraints``) so the reviewer's constraints travel inside
+    the dispatched task's ``context``/``goal``; otherwise the task is kept as
+    is. Returns (allowed, blocked). The gate degrades to allow when no gate
     is armed.
     Test: a task with a 'delete prod' goal under a blocking gate lands in blocked;
-    a 'list status' task lands in allowed.
+    a 'list status' task lands in allowed; a TIGHTEN verdict puts the constraint
+    text into the dispatched task (test_tightened_subtask_carries_constraints).
     """
     allowed: List[Dict[str, Any]] = []
     blocked: List[Dict[str, Any]] = []
@@ -301,9 +332,34 @@ def _gate_tasks(
             continue
         if verdict.decision == "block":
             blocked.append({"goal": task.get("goal", ""), "reason": verdict.reason})
+        elif verdict.decision == "tighten" and verdict.added_constraints:
+            # B1: constraints must reach the child. Stock delegate_task has no
+            # side-channel, so they ride in the task's own context/goal.
+            rewritten = apply_constraints({"tasks": [task]}, verdict.added_constraints)["tasks"][0]
+            allowed.append(rewritten)
+            logger.info(
+                "hermes-mpm orchestrate: gate TIGHTEN applied %d constraint(s) to subtask %r",
+                len(verdict.added_constraints), (task.get("goal") or "")[:60],
+            )
         else:
             allowed.append(task)
     return allowed, blocked
+
+
+def _refused(result: Any) -> bool:
+    """Return whether delegate_task turned the whole call away.
+
+    Why: a refused call started nothing, so it must not count as a duplicate.
+    What: True for an ``error`` reply with no results and no delegation handle.
+    Test: '{"error": "x"}' -> True; a dispatched or results reply -> False.
+    """
+    try:
+        reply = json.loads(result) if isinstance(result, str) else result
+    except ValueError:
+        return False
+    if not isinstance(reply, dict) or "error" not in reply:
+        return False
+    return not (reply.get("results") or reply.get("delegation_id"))
 
 
 def handle(args: Dict[str, Any], **_kwargs) -> str:
@@ -347,6 +403,9 @@ def handle(args: Dict[str, Any], **_kwargs) -> str:
     # Dedup guard: suppress identical fan-outs triggered by async-completion
     # re-entry (the root cause of duplicate calendar events). Wrap the entire
     # check so any failure in the dedup logic falls through to normal dispatch.
+    # The call is recorded before dispatch (to catch a concurrent twin) and
+    # forgotten again if it is refused.
+    _key = None
     try:
         _now = time.monotonic()
         # Prune expired entries first to keep the dict from growing unbounded.
@@ -389,6 +448,12 @@ def handle(args: Dict[str, Any], **_kwargs) -> str:
     # error — it must fall back to the ctx.dispatch_tool path instead.
     _reg = None
     _parent_agent = current_agent()  # Finding 3: per-context agent, never stale
+    if _parent_agent is None:  # stock v1.1.1 passes no agent= to pre_llm_call
+        try:
+            from agent.subagent_lifecycle import get_active_subagent_parent  # noqa: PLC0415
+            _parent_agent = get_active_subagent_parent()
+        except ImportError:
+            pass
     if _parent_agent is not None:
         try:
             from tools.registry import registry as _reg  # noqa: PLC0415
@@ -405,7 +470,11 @@ def handle(args: Dict[str, Any], **_kwargs) -> str:
             result = _CTX.dispatch_tool(DELEGATE_TOOL, payload)
     except Exception as exc:
         logger.warning("hermes-mpm orchestrate: delegate_task dispatch failed: %s", exc)
+        _RECENT_DISPATCHES.pop(_key, None)
         return json.dumps({"error": f"delegate_task dispatch failed: {exc}", "blocked": blocked})
+
+    if _refused(result):
+        _RECENT_DISPATCHES.pop(_key, None)
 
     # No blocked subtasks: return the delegate result verbatim (back-compat).
     if not blocked:

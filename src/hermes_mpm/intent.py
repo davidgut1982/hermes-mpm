@@ -1,25 +1,14 @@
-"""Deterministic intent fast-paths for hermes-mpm.
+"""Deterministic slash commands for hermes-mpm: /weather, /time, /diskfree, /svcstatus.
 
-Why: Some requests are fully answerable without an LLM — weather, time/date,
-disk-free, service-status. Routing them to a stdlib/HTTP handler instead of an
-agent loop is the biggest latency+cost win. This module ports the proven
-weather-deterministic and intent-handlers-core matchers into one place: a
-``pre_llm_call`` handler that matches a plain-text message, EXECUTES the
-corresponding command core in-process (``/weather``, ``/time``, ``/diskfree``,
-``/svcstatus``), and returns the engine's short-circuit bundle
-(``{"final_response"}`` → api_calls == 0). It runs on every surface
-(gateway/TUI/dashboard) identically.
+Why: these are fully answerable without a model, so the user can ask for them
+with a command that costs no tokens.
+What: each handler is ``fn(raw_args) -> str | None``. Weather (Open-Meteo, stdlib
+HTTP) and time (stdlib clock) always answer; disk and service status call
+cluster-ops only when ``CLUSTER_OPS_URL``/``CLUSTER_OPS_TOKEN`` are set, else
+return None.
 
-What: ``match_intent(text)`` is a pure matcher returning a rewrite dict or None.
-``pre_llm_call(**kw)`` reads ``user_message``, matches, runs the command, and
-returns ``{"final_response": <answer>}`` or None. The four slash commands call
-deterministic cores: weather (Open-Meteo, stdlib HTTP) and time (stdlib clock)
-always answer; disk and service call cluster-ops only when ``CLUSTER_OPS_URL``/
-``CLUSTER_OPS_TOKEN`` are set, else return None and the turn proceeds to the LLM.
-
-Test: match_intent("what's the weather in Chicago") -> rewrite to "/weather
-Chicago"; "what time is it" -> "/time …"; "disk usage" -> "/diskfree"; "is the
-gateway up" -> "/svcstatus …"; unrelated prose -> None. See test_intent.py.
+Test: time_command("") returns a clock line; parse_unit("is the gateway up") is
+"hermes-gateway". See test_intent.py.
 """
 
 from __future__ import annotations
@@ -39,73 +28,8 @@ except ImportError:  # pragma: no cover
 TIMEZONE = "America/Chicago"
 _HOST = "hermes"
 
-# Intent slash-command -> command handler name (resolved via module globals at
-# call time so the pre_llm_call short-circuit and the registered commands share
-# one source of truth, and tests can monkeypatch a handler).
-_COMMAND_DISPATCH = {
-    "weather": "weather_command",
-    "time": "time_command",
-    "diskfree": "diskfree_command",
-    "svcstatus": "svcstatus_command",
-}
+# ── Time/date wording ───────────────────────────────────────────────────────
 
-
-# ── Weather matcher (ported from weather-deterministic) ─────────────────────
-
-_WEATHER_INTENT_RE = re.compile(
-    r"\b("
-    r"weather|forecast|temperature|temp|how\s+(?:hot|cold|warm)|"
-    r"is\s+it\s+(?:going\s+to\s+)?(?:rain|snow|sunny|cloudy)|"
-    r"will\s+it\s+(?:rain|snow)|"
-    r"rain(?:ing|fall)?|snow(?:ing|fall)?|humidity|wind\s+speed"
-    r")\b",
-    re.IGNORECASE,
-)
-_LOCATION_RE = re.compile(
-    r"\b(?:in|for|at|near|around)\s+([A-Za-z][A-Za-z0-9 .,'\-]{1,60})",
-    re.IGNORECASE,
-)
-_TRAILING_NOISE_RE = re.compile(
-    r"\s*\b(today|tomorrow|now|please|right\s+now|currently|this\s+week|"
-    r"this\s+weekend|tonight|outside)\b.*$",
-    re.IGNORECASE,
-)
-
-
-def is_weather_intent(text: str) -> bool:
-    """True if *text* looks like a weather request (ported matcher)."""
-    return bool(text and text.strip() and _WEATHER_INTENT_RE.search(text))
-
-
-def extract_location(text: str) -> Optional[str]:
-    """Pull a candidate location out of *text*, or None (defaults handled later)."""
-    if not text:
-        return None
-    m = _LOCATION_RE.search(text)
-    if not m:
-        return None
-    candidate = _TRAILING_NOISE_RE.sub("", m.group(1).strip()).strip(" .,'-")
-    if not candidate or _WEATHER_INTENT_RE.fullmatch(candidate) or len(candidate) < 2:
-        return None
-    # "home"/"here"/etc. are not geocodable places — they mean the default
-    # location (Woodstock, IL). Return None so the /weather rewrite carries no
-    # bogus location and weather_core falls back to the default.
-    from . import weather_core
-
-    if candidate.casefold() in weather_core._HOME_ALIASES:
-        return None
-    return candidate
-
-
-# ── Time/date matcher (ported from time_core) ───────────────────────────────
-
-_TIME_RE = re.compile(
-    r"^\s*(?:"
-    r"what(?:'|’)?s?(?:\s+is)?\s+(?:the\s+|current\s+)?time(?:\s+is\s+it)?"
-    r"|what\s+time\s+is\s+it|current\s+time|the\s+time)"
-    r"(?:\s+(?:now|right\s+now|today|currently|here|please))?\s*\??\s*$",
-    re.IGNORECASE,
-)
 _DATE_RE = re.compile(
     r"^\s*(?:"
     r"what(?:'|’)?s?(?:\s+is)?\s+(?:the\s+|today(?:'|’)?s?\s+|current\s+)?date(?:\s+is\s+it)?"
@@ -122,14 +46,6 @@ _DAY_RE = re.compile(
     r"(?:\s+(?:now|right\s+now|today|currently|please))?\s*\??\s*$",
     re.IGNORECASE,
 )
-
-
-def is_time_intent(text: str) -> bool:
-    """True iff *text* is a time/date/day question (ported matcher)."""
-    if not text or not text.strip():
-        return False
-    s = text.strip()
-    return bool(_TIME_RE.match(s) or _DATE_RE.match(s) or _DAY_RE.match(s))
 
 
 def _time_kind(text: str) -> str:
@@ -155,25 +71,6 @@ def answer_time(text: Optional[str] = None) -> str:
     if kind == "date":
         return f"Today is {weekday}, {pretty_date} ({iso_date})."
     return f"It is {clock} {tzname} on {weekday}, {pretty_date}."
-
-
-# ── Disk matcher (ported from disk_core) ────────────────────────────────────
-
-_DISK_RE = re.compile(
-    r"^\s*(?:"
-    r"how\s+much\s+(?:disk|free\s+disk)\s*(?:space|storage)?\s+(?:is\s+)?(?:free|left|available|used)"
-    r"|how\s+much\s+(?:disk\s+)?space\s+(?:is\s+)?(?:free|left|available)\s+on\s+disk"
-    r"|(?:free\s+)?disk\s*(?:space|usage|free|usage\s+report)?(?:\s+(?:left|free|available|used|report))?"
-    r"|disk\s+free"
-    r"|(?:what(?:'|’)?s?\s+(?:the\s+)?|show\s+(?:me\s+)?(?:the\s+)?|check\s+(?:the\s+)?)disk\s*(?:space|usage|free))"
-    r"(?:\s+(?:on\s+hermes|here|now|please|today))?\s*\??\s*$",
-    re.IGNORECASE,
-)
-
-
-def is_disk_intent(text: str) -> bool:
-    """True iff *text* is a disk-space question about this host (ported matcher)."""
-    return bool(text and text.strip() and _DISK_RE.match(text.strip()))
 
 
 # ── Service matcher (ported from service_core) ──────────────────────────────
@@ -271,85 +168,6 @@ def parse_unit(text: str) -> Optional[str]:
 def is_service_intent(text: str) -> bool:
     """True iff *text* is a service-status question for a KNOWN unit (ported)."""
     return bool(text and text.strip() and parse_unit(text) is not None)
-
-
-# ── Intent matcher + pre_llm_call short-circuit handler ─────────────────────
-
-
-def match_intent(text: str) -> Optional[dict]:
-    """Match deterministic intents and return a rewrite decision, or None.
-
-    Why: One pure function (no event/gateway) so the matching is unit-testable
-    and the dispatch handler stays a thin shell.
-    What: For a non-slash message, tries weather, time, disk, then service (in a
-    stable, mutually-exclusive priority) and returns the corresponding
-    ``{"action": "rewrite", "text": "/<cmd> …"}``; returns None on no match.
-    Test: weather/time/disk/svc phrasings -> their rewrite dict; unrelated text
-    -> None; a leading "/cmd" -> None.
-    """
-    if not text:
-        return None
-    stripped = text.strip()
-    if not stripped or stripped.startswith("/"):
-        return None
-
-    try:
-        if is_weather_intent(stripped):
-            location = extract_location(stripped) or ""
-            return {"action": "rewrite", "text": f"/weather {location}".strip()}
-        if is_time_intent(stripped):
-            return {"action": "rewrite", "text": f"/time {stripped}".strip()}
-        if is_disk_intent(stripped):
-            return {"action": "rewrite", "text": "/diskfree"}
-        if is_service_intent(stripped):
-            return {"action": "rewrite", "text": f"/svcstatus {stripped}".strip()}
-    except Exception as exc:  # never break dispatch
-        logger.debug("hermes-mpm intent match error (deferring): %s", exc)
-        return None
-    return None
-
-
-def pre_llm_call(**kw):
-    """Execute a deterministic intent in-process and short-circuit the turn.
-
-    Why: Weather/time/disk/svc are fully answerable with no LLM. Running on the
-    cross-surface ``pre_llm_call`` seam, this handler answers them identically on
-    gateway/TUI/dashboard and returns the engine's short-circuit bundle
-    (``{"final_response"}`` → api_calls == 0).
-    What: Reads ``user_message`` from kwargs, matches an intent, then EXECUTES the
-    corresponding command core in-process (weather/time/diskfree/svcstatus). On a
-    non-None answer returns ``{"final_response": <answer>}``; if the command
-    returns None (e.g. cluster-ops unavailable) or nothing matched, returns None
-    so the turn proceeds to the LLM. Any error defers (returns None).
-    Test: "what time is it" -> {"final_response": "It is …"}; weather (stubbed
-    core) -> {"final_response": …}; unrelated prose -> None; a command returning
-    None -> None.
-    """
-    try:
-        text = kw.get("user_message") or ""
-        if not isinstance(text, str):
-            return None
-        decision = match_intent(text)
-        if not decision:
-            return None
-        rewrite = decision.get("text") or ""
-        parts = rewrite.split(None, 1)
-        cmd = parts[0].lstrip("/") if parts else ""
-        raw_args = parts[1] if len(parts) > 1 else ""
-        # Resolve the command via module globals so test monkeypatches of e.g.
-        # ``intent.diskfree_command`` are honored, and the dispatch stays in sync
-        # with the actual command handlers (single source of truth).
-        handler_name = _COMMAND_DISPATCH.get(cmd)
-        handler = globals().get(handler_name) if handler_name else None
-        if handler is None:
-            return None
-        answer = handler(raw_args)
-        if answer is None:
-            return None
-        return {"final_response": answer}
-    except Exception as exc:  # never break the turn
-        logger.debug("hermes-mpm intent pre_llm_call error (deferring): %s", exc)
-        return None
 
 
 # ── Slash-command handlers (sync: fn(raw_args) -> str | None) ───────────────

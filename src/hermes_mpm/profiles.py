@@ -35,7 +35,7 @@ def load_profiles() -> Dict[str, Dict[str, Any]]:
     Test: Assert the returned dict is non-empty and contains "calendar".
     """
     text = (
-        resources.files("hermes_mpm")
+        resources.files(__package__)
         .joinpath(DEFAULT_PROFILES_RESOURCE)
         .read_text(encoding="utf-8")
     )

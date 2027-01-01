@@ -18,12 +18,10 @@ This fallback does NOT apply to CB#8-governed changes (those HALT).
 from __future__ import annotations
 
 import logging
-import os
 import shutil
 import subprocess
 import threading
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Optional
 
 logger = logging.getLogger("hermes_mpm.hard_gate")
@@ -145,7 +143,7 @@ def _parse_toon_status(output: str) -> GateResult:
                 in_steps = False
             else:
                 parts = stripped.split(",")
-                if len(parts) >= 2 and not ":" in stripped:
+                if len(parts) >= 2 and ":" not in stripped:
                     steps[parts[0]] = parts[1]
                     continue
 

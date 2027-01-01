@@ -76,6 +76,18 @@ def test_tiering_merge_adjacent_batch():
     assert tiering.classify_blast_radius("delegate_task", args) == "merge_adjacent"
 
 
+def test_tiering_json_string_batch_tiers_like_the_list_batch():
+    """B1: a JSON-array string is a batch stock recovers, so it must tier exactly
+    like the equivalent list (merge_adjacent for several tasks, by goal for one);
+    a string that is not a JSON array falls back to the top-level goal."""
+    batch = [{"goal": "run the tests"}, {"goal": "format the code"}]
+    as_str = json.dumps(batch)
+    assert tiering.classify_blast_radius("delegate_task", {"tasks": as_str}) == "merge_adjacent"
+    one = json.dumps([{"goal": "rotate the auth keys"}])
+    assert tiering.classify_blast_radius("delegate_task", {"tasks": one}) == "elevated"
+    assert tiering.classify_blast_radius("delegate_task", {"tasks": "[not json"}) == "standard"
+
+
 def test_tiering_standard_default():
     assert tiering.classify_blast_radius("delegate_task", {"goal": "run the tests"}) == "standard"
 
@@ -243,6 +255,385 @@ def test_tighten_finding3_same_type_still_valid():
     assert ok is True, "Finding 3 control: str->str with valid prefix must still pass"
 
 
+# ── 3b. B1 — CONSTRAINTS MUST REACH THE CHILD ────────────────────────────────
+
+
+def test_apply_constraints_appends_to_task_context():
+    """B1: each task's non-empty context receives the constraint block (append-only).
+
+    Why: Stock v1.1.1 delegate_task has no gate_constraints parameter; the child
+    prompt is built from context/goal, so constraints must live there.
+    What: Two tasks with contexts -> both contexts end with the block, base text
+    is preserved verbatim as the prefix, and the result passes validate_tighten.
+    Test: passes iff both tasks carry the block and the tightening validates.
+    """
+    base = {
+        "tasks": [
+            {"profile": "engineer", "goal": "rotate keys", "context": "staging only"},
+            {"profile": "ops", "goal": "restart api", "context": "check load first"},
+        ]
+    }
+    out = tighten_mod.apply_constraints(base, ["no production systems", "log every step"])
+    for t in out["tasks"]:
+        assert t["context"].startswith(tighten_mod.CONSTRAINT_HEADER) is False  # base first
+        assert tighten_mod.CONSTRAINT_HEADER in t["context"]
+        assert "- no production systems" in t["context"] and "- log every step" in t["context"]
+    assert out["tasks"][0]["context"].startswith("staging only")
+    assert base["tasks"][0]["context"] == "staging only", "base args must not be mutated"
+    ok, reason = tighten_mod.validate_tighten(base, out)
+    assert ok, f"append-only tightening must validate: {reason}"
+
+
+def test_apply_constraints_falls_back_to_goal_when_context_empty():
+    """B1: an empty/missing context falls back to goal (empty-base rule), both-empty sets context.
+
+    Why: validate_tighten forbids growing an empty base string, and profile-based
+    subtasks often carry an empty context — goal is the one field every child reads.
+    What: task{context:'', goal:'list files'} -> goal grows, context untouched;
+    task{goal:'x'} (no context) -> goal grows; task{} -> new context key.
+    Test: passes iff the block lands where expected and every case validates.
+    """
+    base = {
+        "tasks": [
+            {"goal": "list files", "context": ""},
+            {"goal": "read log"},
+            {},
+        ]
+    }
+    out = tighten_mod.apply_constraints(base, ["read-only"])
+    assert tighten_mod.CONSTRAINT_HEADER in out["tasks"][0]["goal"]
+    assert out["tasks"][0]["context"] == "", "empty context must stay empty (empty-base rule)"
+    assert out["tasks"][1]["goal"].startswith("read log")
+    assert tighten_mod.CONSTRAINT_HEADER in out["tasks"][1]["goal"]
+    assert "context" not in base["tasks"][2]
+    assert tighten_mod.CONSTRAINT_HEADER in out["tasks"][2]["context"]
+    ok, reason = tighten_mod.validate_tighten(base, out)
+    assert ok, f"goal-fallback tightening must validate: {reason}"
+
+
+def test_apply_constraints_single_goal_call():
+    """B1: a single-goal delegate_task call (no tasks) gets the block in its top-level context."""
+    base = {"goal": "deploy build", "context": "to the canary host"}
+    out = tighten_mod.apply_constraints(base, ["require CI green first"])
+    assert out["context"].startswith("to the canary host")
+    assert "- require CI green first" in out["context"]
+    assert "gate_constraints" not in out, "inert v0.18 side-channel key must not be emitted"
+    ok, _ = tighten_mod.validate_tighten(base, out)
+    assert ok
+
+
+def test_apply_constraints_empty_tasks_list_is_single_goal_call():
+    """B1: the legacy {"tasks": [], "goal": ...} shape is reviewed as a single-goal
+    call (adapter._review uses `isinstance(tasks, list) and tasks`), so its block
+    must land in the top-level context/goal instead of being dropped by a
+    zero-iteration batch loop."""
+    base = {"tasks": [], "goal": "rotate the auth keys", "context": "staging"}
+    out = tighten_mod.apply_constraints(base, ["staging only"])
+    assert out["tasks"] == []
+    assert out["context"].startswith("staging")
+    assert "- staging only" in out["context"]
+    assert base["context"] == "staging", "base args must not be mutated"
+    ok, reason = tighten_mod.validate_tighten(base, out)
+    assert ok, f"legacy empty-tasks shape must validate: {reason}"
+
+    # No top-level context -> goal carries the block.
+    base2 = {"tasks": [], "goal": "rotate the auth keys"}
+    out2 = tighten_mod.apply_constraints(base2, ["staging only"])
+    assert out2["goal"].startswith("rotate the auth keys")
+    assert "- staging only" in out2["goal"]
+    ok, reason = tighten_mod.validate_tighten(base2, out2)
+    assert ok, reason
+
+
+def test_apply_constraints_per_task_keeps_constraints_with_their_own_task():
+    """B1 (batch seam): with per_task aligned to tasks, each task receives only
+    its own constraint; an empty per-task entry leaves that task untouched; a
+    length mismatch falls back to the flat behaviour."""
+    base = {
+        "tasks": [
+            {"profile": "engineer", "goal": "rotate keys", "context": "staging"},
+            {"profile": "search", "goal": "research rotation practice", "context": "read-only"},
+            {"profile": "ops", "goal": "restart api", "context": "canary"},
+        ]
+    }
+    flat = ["do not modify files", "cite sources"]
+    per_task = [["do not modify files"], ["cite sources"], []]
+    out = tighten_mod.apply_constraints(base, flat, per_task=per_task)
+    assert "- do not modify files" in out["tasks"][0]["context"]
+    assert "cite sources" not in out["tasks"][0]["context"]
+    assert "- cite sources" in out["tasks"][1]["context"]
+    assert "do not modify files" not in out["tasks"][1]["context"]
+    assert out["tasks"][2] == base["tasks"][2], "empty per-task entry must leave the task untouched"
+    assert out["tasks"][2] == {"profile": "ops", "goal": "restart api", "context": "canary"}
+    assert base["tasks"][0]["context"] == "staging", "base args must not be mutated"
+    ok, reason = tighten_mod.validate_tighten(base, out)
+    assert ok, f"per-task tightening must validate: {reason}"
+
+    # Length mismatch -> flat behaviour (every task gets the whole list).
+    mismatch = tighten_mod.apply_constraints(base, flat, per_task=[["only one"]])
+    for t in mismatch["tasks"]:
+        assert "- do not modify files" in t["context"] and "- cite sources" in t["context"]
+    ok, reason = tighten_mod.validate_tighten(base, mismatch)
+    assert ok, reason
+
+    # per_task=None keeps the flat behaviour for a single task / single goal.
+    single = tighten_mod.apply_constraints({"tasks": [base["tasks"][0]]}, ["read-only"])
+    assert "- read-only" in single["tasks"][0]["context"]
+
+
+def test_coerce_tasks_matches_stock_recovery():
+    """B1: a tasks value is normalized the way stock v1.1.1 normalizes it before
+    dispatch — a list passes through, a JSON-array string is parsed, everything
+    else is not a batch."""
+    batch = [{"goal": "a"}, {"goal": "b"}]
+    assert tighten_mod.coerce_tasks(batch) is batch
+    assert tighten_mod.coerce_tasks(json.dumps(batch)) == batch
+    assert tighten_mod.coerce_tasks('  [ {"goal": "a"} ]  ') == [{"goal": "a"}]
+    assert tighten_mod.coerce_tasks("[]") == []
+    assert tighten_mod.coerce_tasks("[not json") is None
+    assert tighten_mod.coerce_tasks('{"goal": "a"}') is None
+    assert tighten_mod.coerce_tasks("") is None
+    assert tighten_mod.coerce_tasks(None) is None
+    assert tighten_mod.coerce_tasks({"goal": "a"}) is None
+
+
+def test_apply_constraints_json_string_tasks_tightened_inside_the_encoded_batch():
+    """B1: a JSON-array STRING tasks value is a batch stock recovers into real
+    children while ignoring the top-level context/goal, so the block must land
+    inside the encoded tasks (per task when per_task is given) and the field
+    must stay a string stock can still recover."""
+    base = {
+        "tasks": json.dumps([
+            {"profile": "engineer", "goal": "rotate keys", "context": "staging"},
+            {"profile": "search", "goal": "research rotation practice", "context": "read-only"},
+        ]),
+        "context": "shared context",
+    }
+    original = base["tasks"]
+    out = tighten_mod.apply_constraints(
+        base, ["do not modify files", "cite sources"],
+        per_task=[["do not modify files"], ["cite sources"]],
+    )
+    assert isinstance(out["tasks"], str), "the field must stay a string stock can recover"
+    parsed = json.loads(out["tasks"])
+    assert "- do not modify files" in parsed[0]["context"]
+    assert "cite sources" not in parsed[0]["context"]
+    assert "- cite sources" in parsed[1]["context"]
+    assert "do not modify files" not in parsed[1]["context"]
+    assert out["context"] == "shared context", "the batch form never reads the top-level context"
+    assert base["tasks"] == original, "base args must not be mutated"
+    ok, reason = tighten_mod.validate_tighten(base, out)
+    assert ok, f"JSON-string batch tightening must validate: {reason}"
+
+    # per_task=None keeps the flat behaviour inside the encoded batch.
+    flat = tighten_mod.apply_constraints(base, ["read-only"])
+    assert isinstance(flat["tasks"], str)
+    assert all("- read-only" in t["context"] for t in json.loads(flat["tasks"]))
+    ok, reason = tighten_mod.validate_tighten(base, flat)
+    assert ok, reason
+
+    # The proof is element-wise on the parsed batch, not a string-prefix check.
+    dropped = json.loads(out["tasks"])
+    del dropped[0]["context"]
+    ok, reason = tighten_mod.validate_tighten(base, {**base, "tasks": json.dumps(dropped)})
+    assert not ok and "context" in reason
+    reordered = json.dumps([parsed[1], parsed[0]])
+    ok, _reason = tighten_mod.validate_tighten(base, {**base, "tasks": reordered})
+    assert not ok, "reordered tasks must be rejected inside the encoded batch too"
+    # A proposed string that is no longer a JSON array cannot be proven -> rejected.
+    ok, _reason = tighten_mod.validate_tighten(base, {**base, "tasks": "[not json"})
+    assert not ok
+
+
+def test_apply_constraints_non_json_array_string_tasks_is_single_goal_call():
+    """B1: a tasks string that is not a JSON array is not a batch stock can
+    recover, so the block lands in the top-level context/goal like a single-goal
+    call and the string is left untouched."""
+    base = {"tasks": "[not json", "goal": "rotate the auth keys", "context": "staging"}
+    out = tighten_mod.apply_constraints(base, ["staging only"])
+    assert out["tasks"] == "[not json"
+    assert out["context"].startswith("staging") and "- staging only" in out["context"]
+    ok, reason = tighten_mod.validate_tighten(base, out)
+    assert ok, reason
+
+    # JSON that parses to a non-list is not a batch either.
+    base2 = {"tasks": '{"goal": "rotate the auth keys"}', "goal": "rotate the auth keys"}
+    out2 = tighten_mod.apply_constraints(base2, ["staging only"])
+    assert out2["tasks"] == '{"goal": "rotate the auth keys"}'
+    assert out2["goal"].startswith("rotate the auth keys") and "- staging only" in out2["goal"]
+    ok, reason = tighten_mod.validate_tighten(base2, out2)
+    assert ok, reason
+
+
+def test_tighten_tasks_list_of_dicts_elementwise():
+    """B1: Rule 3 compares task dicts element-wise — grown context valid, removed key invalid.
+
+    Also covers reorder and length change.
+
+    Why: the old membership check (item not in proposed) rejected any edit inside
+    a task dict, which would have made a legitimate constraint append unprovable.
+    What: identical list -> valid; appended context -> valid; a task losing a key
+    -> invalid; tasks reordered -> invalid; shorter list -> invalid.
+    Test: passes iff each case returns the expected verdict.
+    """
+    base = {"tasks": [{"goal": "a", "context": "c"}, {"goal": "b"}]}
+    same = {"tasks": [{"goal": "a", "context": "c"}, {"goal": "b"}]}
+    ok, _ = tighten_mod.validate_tighten(base, same)
+    assert ok
+    ok, _ = tighten_mod.validate_tighten(
+        base, {"tasks": [{"goal": "a", "context": "c\n\n- x"}, {"goal": "b"}]}
+    )
+    assert ok, "a constraint appended inside a task dict is a tightening"
+    ok, reason = tighten_mod.validate_tighten(base, {"tasks": [{"goal": "a"}, {"goal": "b"}]})
+    assert not ok and "context" in reason, "a task losing a key must be rejected"
+    reordered = {"tasks": [{"goal": "b"}, {"goal": "a", "context": "c"}]}
+    ok, reason = tighten_mod.validate_tighten(base, reordered)
+    assert not ok, "reordered tasks must be rejected (order is part of the request)"
+    ok, reason = tighten_mod.validate_tighten(base, {"tasks": [{"goal": "a", "context": "c"}]})
+    assert not ok and "length" in reason
+    # A grant key smuggled into a task dict is still refused.
+    ok, reason = tighten_mod.validate_tighten(
+        base, {"tasks": [{"goal": "a", "context": "c", "tools": ["terminal"]}, {"goal": "b"}]}
+    )
+    assert not ok and "grant" in reason
+
+
+def test_middleware_tighten_puts_constraint_in_dispatched_task(tmp_path):
+    """B1 (engine seam): a TIGHTEN verdict rewrites args so the dispatched task carries the block.
+
+    Why: the engine honours the tool_request middleware payload (args rewrite);
+    the rewritten args must be the ones the child reads and must pass the
+    append-only proof, otherwise middleware_callback drops the tighten.
+    What: mock reviewer TIGHTEN; call middleware_callback with one elevated task;
+    assert the returned args' task context ends with the block and validates.
+    Test: passes iff {'args': ...} is returned with the constraint in the task.
+    """
+    adapter = _make_adapter(tmp_path)
+    args = {"tasks": [{"profile": "engineer", "goal": "rotate the auth keys",
+                       "context": "staging"}]}
+    with patch(
+        "hermes_mpm.gate.adapter.call_reviewer", return_value="TIGHTEN: limit scope to staging only"
+    ):
+        result = adapter.middleware_callback("delegate_task", args, tool_call_id="mw-tighten")
+    assert isinstance(result, dict) and "args" in result, (
+        f"tighten must rewrite args; got {result!r}"
+    )
+    ctx = result["args"]["tasks"][0]["context"]
+    assert ctx.startswith("staging") and "- limit scope to staging only" in ctx
+    assert "gate_constraints" not in result["args"]
+    ok, reason = tighten_mod.validate_tighten(args, result["args"])
+    assert ok, reason
+
+
+def test_middleware_batch_tighten_keeps_constraints_per_task(tmp_path):
+    """B1 (engine seam, batch): the reviewer returns different constraints for
+    different tasks; each dispatched task must carry only its own constraint, an
+    allowed task is left untouched, the audit still records the flat list, and
+    the rewrite passes the append-only proof."""
+    adapter = _make_adapter(tmp_path)
+    args = {
+        "tasks": [
+            {"profile": "engineer", "goal": "rotate the auth keys", "context": "staging"},
+            {"profile": "search", "goal": "research rotation practice", "context": "read-only"},
+            {"profile": "ops", "goal": "restart api", "context": "canary"},
+        ]
+    }
+
+    def _fake_reviewer(prompt, config):
+        if "rotate the auth keys" in prompt:
+            return "TIGHTEN: do not modify files"
+        if "research rotation practice" in prompt:
+            return "TIGHTEN: cite sources"
+        return "ALLOW"
+
+    with patch("hermes_mpm.gate.adapter.call_reviewer", side_effect=_fake_reviewer) as mock_call:
+        result = adapter.middleware_callback("delegate_task", args, tool_call_id="mw-batch-tighten")
+    assert mock_call.call_count == 3
+    assert isinstance(result, dict) and "args" in result, (
+        f"batch tighten must rewrite args; got {result!r}"
+    )
+    tasks = result["args"]["tasks"]
+    assert "- do not modify files" in tasks[0]["context"]
+    assert "cite sources" not in tasks[0]["context"]
+    assert "- cite sources" in tasks[1]["context"]
+    assert "do not modify files" not in tasks[1]["context"]
+    assert tasks[2] == args["tasks"][2], "an allowed task must be dispatched untouched"
+    assert "gate_constraints" not in result["args"]
+    ok, reason = tighten_mod.validate_tighten(args, result["args"])
+    assert ok, reason
+
+    audit_lines = (tmp_path / "audit.jsonl").read_text().splitlines()
+    records = [json.loads(line) for line in audit_lines if line.strip()]
+    tighten_records = [r for r in records if r.get("tool_call_id") == "mw-batch-tighten"]
+    assert len(tighten_records) == 1
+    assert tighten_records[0]["decision"] == "tighten"
+    assert tighten_records[0]["constraints"] == ["do not modify files", "cite sources"]
+
+
+def test_middleware_tighten_legacy_empty_tasks_lands_in_top_level_context(tmp_path):
+    """B1 (engine seam): the legacy {"tasks": [], "goal": ...} shape is reviewed
+    as a single-goal call, so a TIGHTEN verdict must land in the top-level
+    context rather than being silently dropped."""
+    adapter = _make_adapter(tmp_path)
+    args = {"tasks": [], "goal": "rotate the auth keys", "context": "staging"}
+    with patch(
+        "hermes_mpm.gate.adapter.call_reviewer", return_value="TIGHTEN: staging only"
+    ):
+        result = adapter.middleware_callback("delegate_task", args, tool_call_id="mw-legacy")
+    assert isinstance(result, dict) and "args" in result, (
+        f"legacy empty-tasks tighten must rewrite args; got {result!r}"
+    )
+    assert result["args"]["tasks"] == []
+    assert result["args"]["context"].startswith("staging")
+    assert "- staging only" in result["args"]["context"]
+    ok, reason = tighten_mod.validate_tighten(args, result["args"])
+    assert ok, reason
+
+
+def test_middleware_json_string_batch_reviewed_per_task_and_tightened_in_string(tmp_path):
+    """B1 (engine seam, JSON-string batch): stock recovers a JSON-array string
+    into a real batch, so the gate must review it per task (not as one opaque
+    goal) and deliver each task's own constraint inside the encoded string; the
+    top-level context is never read by the batch form, so it must stay put."""
+    adapter = _make_adapter(tmp_path)
+    args = {
+        "tasks": json.dumps([
+            {"profile": "engineer", "goal": "rotate the auth keys", "context": "staging"},
+            {"profile": "search", "goal": "research rotation practice", "context": "read-only"},
+        ]),
+        "context": "",
+    }
+
+    def _fake_reviewer(prompt, config):
+        if "rotate the auth keys" in prompt:
+            return "TIGHTEN: do not modify files"
+        if "research rotation practice" in prompt:
+            return "TIGHTEN: cite sources"
+        return "ALLOW"
+
+    with patch("hermes_mpm.gate.adapter.call_reviewer", side_effect=_fake_reviewer) as mock_call:
+        result = adapter.middleware_callback("delegate_task", args, tool_call_id="mw-json-batch")
+    assert mock_call.call_count == 2, "a JSON-string batch must be reviewed per task"
+    assert isinstance(result, dict) and "args" in result, (
+        f"JSON-string batch tighten must rewrite args; got {result!r}"
+    )
+    assert isinstance(result["args"]["tasks"], str)
+    tasks = json.loads(result["args"]["tasks"])
+    assert "- do not modify files" in tasks[0]["context"]
+    assert "cite sources" not in tasks[0]["context"]
+    assert "- cite sources" in tasks[1]["context"]
+    assert "do not modify files" not in tasks[1]["context"]
+    assert result["args"]["context"] == "", "the batch form never reads the top-level context"
+    ok, reason = tighten_mod.validate_tighten(args, result["args"])
+    assert ok, reason
+
+    audit_lines = (tmp_path / "audit.jsonl").read_text().splitlines()
+    records = [json.loads(line) for line in audit_lines if line.strip()]
+    rec = [r for r in records if r.get("tool_call_id") == "mw-json-batch"]
+    assert len(rec) == 1 and rec[0]["decision"] == "tighten"
+    assert rec[0]["constraints"] == ["do not modify files", "cite sources"]
+
+
 # ── 4. CROSS-LAB GUARD ──────────────────────────────────────────────────────
 
 
@@ -288,6 +679,201 @@ def test_cross_lab_same_lab_fail_closed(tmp_path):
     assert isinstance(res, dict), "block result must be a dict for the engine to honor it"
     assert res.get("action") == "block"
     assert "cross-lab" in res.get("message", "").lower()
+
+
+def test_cross_lab_guard_disabled_allows_same_lab(tmp_path):
+    """cross_lab_guard=False: same-lab reviewer is allowed (gate armed normally)."""
+    import hermes_mpm.gate.adapter as _adapter_mod
+    from hermes_mpm.gate import register_gate
+
+    registered = {"hooks": {}, "middleware": {}}
+
+    class _Ctx:
+        def register_middleware(self, kind, callback):
+            registered["middleware"][kind] = callback
+
+        def register_hook(self, hook_name, callback):
+            registered["hooks"][hook_name] = callback
+
+    raw = {
+        "hermes_mpm": {
+            "review_gate": {
+                "cross_lab_guard": False,
+                "reviewer": {"model": "deepseek/deepseek-v4-pro"},
+            },
+            "tiers": {"main": {"model": "deepseek/deepseek-v4-flash"}},
+        }
+    }
+    try:
+        register_gate(_Ctx(), raw_config=raw)
+        assert registered["hooks"].get("pre_tool_call") is not None
+        adapter = _adapter_mod._ACTIVE_ADAPTER
+        assert adapter is not None
+        assert adapter._fail_closed_override is False, (
+            "cross_lab_guard=False must NOT put the gate in fail-closed override"
+        )
+        # The adapter substitutes a placeholder reason when none is supplied; what
+        # matters is that the real cross-lab block reason was never set.
+        assert "share lab" not in adapter._fail_closed_reason
+    finally:
+        from hermes_mpm.gate.adapter import set_active_adapter
+
+        set_active_adapter(None)
+
+
+def test_cross_lab_guard_enabled_same_lab_fail_closed(tmp_path):
+    """cross_lab_guard=True: same-lab reviewer triggers fail-closed override."""
+    import hermes_mpm.gate.adapter as _adapter_mod
+    from hermes_mpm.gate import register_gate
+
+    registered = {"hooks": {}, "middleware": {}}
+
+    class _Ctx:
+        def register_middleware(self, kind, callback):
+            registered["middleware"][kind] = callback
+
+        def register_hook(self, hook_name, callback):
+            registered["hooks"][hook_name] = callback
+
+    raw = {
+        "hermes_mpm": {
+            "review_gate": {
+                "cross_lab_guard": True,
+                "reviewer": {"model": "deepseek/deepseek-v4-pro"},
+            },
+            "tiers": {"main": {"model": "deepseek/deepseek-v4-flash"}},
+        }
+    }
+    try:
+        register_gate(_Ctx(), raw_config=raw)
+        adapter = _adapter_mod._ACTIVE_ADAPTER
+        assert adapter is not None
+        assert adapter._fail_closed_override is True
+        assert "cross-lab" in adapter._fail_closed_reason.lower()
+    finally:
+        from hermes_mpm.gate.adapter import set_active_adapter
+
+        set_active_adapter(None)
+
+
+def test_cross_lab_guard_default_active_when_absent(tmp_path):
+    """Key absent: guard defaults to active — same-lab still fails closed."""
+    import hermes_mpm.gate.adapter as _adapter_mod
+    from hermes_mpm.gate import register_gate
+
+    registered = {"hooks": {}, "middleware": {}}
+
+    class _Ctx:
+        def register_middleware(self, kind, callback):
+            registered["middleware"][kind] = callback
+
+        def register_hook(self, hook_name, callback):
+            registered["hooks"][hook_name] = callback
+
+    raw = {
+        "hermes_mpm": {
+            "review_gate": {
+                "reviewer": {"model": "deepseek/deepseek-v4-pro"},
+            },
+            "tiers": {"main": {"model": "deepseek/deepseek-v4-flash"}},
+        }
+    }
+    try:
+        register_gate(_Ctx(), raw_config=raw)
+        adapter = _adapter_mod._ACTIVE_ADAPTER
+        assert adapter is not None
+        assert adapter._fail_closed_override is True, (
+            "cross_lab_guard absent must default to active (fail-closed)"
+        )
+        assert "cross-lab" in adapter._fail_closed_reason.lower()
+    finally:
+        from hermes_mpm.gate.adapter import set_active_adapter
+
+        set_active_adapter(None)
+
+
+def test_cross_lab_guard_glm_spellings_are_one_lab():
+    """z.ai / zai / z-ai / glm / zhipu are one vendor — every spelling shares a lab."""
+    from hermes_mpm.gate import derive_lab
+
+    for model_id in ("zai/glm-5.4", "z.ai/glm-5.4", "z-ai/glm-5", "glm-4.6", "zhipu/glm-4"):
+        assert derive_lab(model_id) == "z.ai", model_id
+
+
+def test_cross_lab_guard_default_blocks_glm_pair():
+    """Default guard: GLM orchestrator + GLM reviewer under different spellings fails closed."""
+    import hermes_mpm.gate.adapter as _adapter_mod
+    from hermes_mpm.gate import register_gate
+
+    class _Ctx:
+        def register_middleware(self, kind, callback):
+            pass
+
+        def register_hook(self, hook_name, callback):
+            pass
+
+    raw = {
+        "hermes_mpm": {
+            "review_gate": {"reviewer": {"model": "z-ai/glm-4.6"}},
+            "tiers": {"main": {"model": "zai/glm-5.4"}},
+        }
+    }
+    try:
+        register_gate(_Ctx(), raw_config=raw)
+        adapter = _adapter_mod._ACTIVE_ADAPTER
+        assert adapter is not None
+        assert adapter._fail_closed_override is True, (
+            "GLM reviewing GLM must fail closed when cross_lab_guard is absent"
+        )
+        assert "cross-lab" in adapter._fail_closed_reason.lower()
+    finally:
+        from hermes_mpm.gate.adapter import set_active_adapter
+
+        set_active_adapter(None)
+
+
+def test_cross_lab_guard_disabled_arms_glm_pair(caplog):
+    """cross_lab_guard=False on the GLM pair arms normally and the ACTIVE line says so."""
+    import logging
+
+    import hermes_mpm.gate.adapter as _adapter_mod
+    from hermes_mpm.gate import register_gate
+
+    class _Ctx:
+        def register_middleware(self, kind, callback):
+            pass
+
+        def register_hook(self, hook_name, callback):
+            pass
+
+    raw = {
+        "hermes_mpm": {
+            "review_gate": {"cross_lab_guard": False, "reviewer": {"model": "z-ai/glm-4.6"}},
+            "tiers": {"main": {"model": "zai/glm-5.4"}},
+        }
+    }
+    try:
+        with caplog.at_level(logging.DEBUG, logger="hermes_mpm.gate"):
+            register_gate(_Ctx(), raw_config=raw)
+
+        adapter = _adapter_mod._ACTIVE_ADAPTER
+        assert adapter is not None
+        assert adapter._fail_closed_override is False
+        assert "share lab" not in adapter._fail_closed_reason
+
+        all_messages = " ".join(caplog.messages)
+        assert "cross-lab guard DISABLED" in all_messages, (
+            f"opt-out must be logged as a warning; got: {caplog.messages}"
+        )
+        active_lines = [m for m in caplog.messages if "review gate: ACTIVE" in m]
+        assert active_lines, "must emit 'review gate: ACTIVE' line"
+        assert "cross_lab_guard=false" in active_lines[0], (
+            f"ACTIVE line must show the disabled guard; got: {active_lines[0]!r}"
+        )
+    finally:
+        from hermes_mpm.gate.adapter import set_active_adapter
+
+        set_active_adapter(None)
 
 
 def test_cross_lab_different_lab_normal(tmp_path):
@@ -1102,6 +1688,74 @@ def test_low1_empty_orchestrator_model_fails_closed(tmp_path, caplog):
     )
 
 
+def test_low1_unknown_orchestrator_lab_tolerated_when_guard_disabled(caplog):
+    """cross_lab_guard=False + missing tiers.main.model: the gate arms normally.
+
+    Why: the knob is the operator's explicit waiver of the independence rule;
+    the unknown-lab check only exists to enforce that rule, so forcing
+    fail-closed here would make the opt-out silently ineffective.
+    What: register_gate must warn that the unknown lab is tolerated, leave the
+    adapter out of fail-closed override, and emit the ACTIVE line.
+    Test: adapter._fail_closed_override is False; warning + ACTIVE line present;
+    a below-tier delegate_task call is not blocked.
+    """
+    import logging
+
+    import hermes_mpm.gate.adapter as _adapter_mod
+    from hermes_mpm.gate import register_gate
+    from hermes_mpm.gate.adapter import set_active_adapter
+
+    registered = {"hooks": {}, "middleware": {}}
+
+    class _Ctx:
+        def register_middleware(self, kind, callback):
+            registered["middleware"][kind] = callback
+
+        def register_hook(self, hook_name, callback):
+            registered["hooks"][hook_name] = callback
+
+    raw = {
+        "hermes_mpm": {
+            "review_gate": {
+                "cross_lab_guard": False,
+                "reviewer": {"model": "deepseek/deepseek-v4-pro"},
+            },
+            # deliberate absence of 'tiers' key
+        }
+    }
+
+    try:
+        with caplog.at_level(logging.DEBUG, logger="hermes_mpm.gate"):
+            register_gate(_Ctx(), raw_config=raw)
+
+        adapter = _adapter_mod._ACTIVE_ADAPTER
+        assert adapter is not None
+        assert adapter._fail_closed_override is False, (
+            "cross_lab_guard=False must NOT fail-closed on an unknown orchestrator lab"
+        )
+        assert "lab independence" not in adapter._fail_closed_reason
+
+        all_messages = " ".join(caplog.messages)
+        assert (
+            "cross-lab guard disabled by config; orchestrator lab unknown is tolerated"
+            in all_messages
+        ), f"must log the tolerated unknown lab; got: {caplog.messages}"
+        assert "cannot verify lab independence" not in all_messages
+
+        active_lines = [m for m in caplog.messages if "review gate: ACTIVE" in m]
+        assert active_lines, "must emit 'review gate: ACTIVE' line"
+        assert "cross_lab_guard=false" in active_lines[0], active_lines[0]
+        assert "orchestrator_lab=(unknown)" in active_lines[0], active_lines[0]
+
+        assert registered["hooks"].get("pre_tool_call") is not None
+        assert registered["middleware"].get("tool_request") is not None
+        hook = registered["hooks"]["pre_tool_call"]
+        res = hook("delegate_task", {"goal": "list status"}, tool_call_id="low1-waived")
+        assert res is None, f"armed gate must let a trivial task through; got {res!r}"
+    finally:
+        set_active_adapter(None)
+
+
 def test_low1_nonempty_orchestrator_model_logs_both_labs(tmp_path, caplog):
     """LOW-1 control: known orchestrator model logs derived labs at startup."""
     import logging
@@ -1245,6 +1899,46 @@ def test_active_log_includes_orchestrator_lab(caplog):
     )
 
 
+def test_active_log_includes_cross_lab_guard_default(caplog):
+    """ACTIVE log line must report the cross_lab_guard state (default true).
+
+    Why: A same-lab reviewer is only allowed when the guard was deliberately
+    disabled; the state line is what operators grep, so it must show the knob.
+    What: The 'review gate: ACTIVE ...' line must contain 'cross_lab_guard=true'
+    when the key is absent from config.
+    Test: register_gate without cross_lab_guard; assert 'cross_lab_guard=true'.
+    """
+    import logging
+
+    from hermes_mpm.gate import register_gate
+    from hermes_mpm.gate.adapter import set_active_adapter
+
+    class _Ctx:
+        def register_middleware(self, kind, callback):
+            pass
+
+        def register_hook(self, hook_name, callback):
+            pass
+
+    raw = {
+        "hermes_mpm": {
+            "review_gate": {"reviewer": {"model": "deepseek/deepseek-v4-pro"}},
+            "tiers": {"main": {"model": "anthropic/claude-sonnet-4.6"}},
+        }
+    }
+    try:
+        with caplog.at_level(logging.DEBUG, logger="hermes_mpm.gate"):
+            register_gate(_Ctx(), raw_config=raw)
+
+        active_lines = [m for m in caplog.messages if "review gate: ACTIVE" in m]
+        assert active_lines, "must emit 'review gate: ACTIVE' line"
+        assert "cross_lab_guard=true" in active_lines[0], (
+            f"ACTIVE line must contain 'cross_lab_guard=true'; got: {active_lines[0]!r}"
+        )
+    finally:
+        set_active_adapter(None)
+
+
 # ── CHANGE 2: Outer-catch failure path logs at ERROR level ────────────────────
 
 
@@ -1313,6 +2007,7 @@ def _make_raw_config(
     orchestrator_model: str = "anthropic/claude-sonnet-4.6",
     gated_tiers: list[str] | None = None,
     fail_closed: bool = True,
+    cross_lab_guard: bool = True,
 ) -> dict:
     """Build a raw config dict for gate-status tests."""
     tiers: dict = {}
@@ -1322,6 +2017,7 @@ def _make_raw_config(
         "review_gate": {
             "enabled": enabled,
             "fail_closed": fail_closed,
+            "cross_lab_guard": cross_lab_guard,
             "reviewer": {"model": reviewer_model},
         }
     }
@@ -1413,6 +2109,46 @@ def test_gate_status_disabled_exits_zero(capsys):
     out = capsys.readouterr().out
     assert rc == 0, f"disabled gate must return exit 0; got {rc}. output: {out}"
     assert "DISABLED" in out, f"disabled gate must print DISABLED; got: {out!r}"
+
+
+def test_gate_status_guard_disabled_same_lab_exits_zero(capsys):
+    """gate-status mirrors register_gate: cross_lab_guard=false + same lab arms, so exit 0."""
+    from hermes_mpm.cli import _gate_status_handler
+
+    raw = _make_raw_config(
+        reviewer_model="deepseek/deepseek-v4-pro",
+        orchestrator_model="deepseek/deepseek-v4-flash",
+        cross_lab_guard=False,
+    )
+    rc = _gate_status_handler(raw)
+    out = capsys.readouterr().out
+    assert rc == 0, f"waived same-lab config must return exit 0; got {rc}. output: {out}"
+    assert "WARN" not in out, f"waived same-lab config must not WARN; got: {out!r}"
+    assert "cross_lab_guard=false" in out, out
+    assert "cross_lab_guard:  false" in out, out
+
+
+def test_gate_status_guard_disabled_unknown_lab_exits_zero(capsys):
+    """gate-status mirrors register_gate: cross_lab_guard=false + no tiers.main.model arms."""
+    from hermes_mpm.cli import _gate_status_handler
+
+    raw = _make_raw_config(orchestrator_model="", cross_lab_guard=False)
+    rc = _gate_status_handler(raw)
+    out = capsys.readouterr().out
+    assert rc == 0, f"waived unknown-lab config must return exit 0; got {rc}. output: {out}"
+    assert "WARN" not in out, f"waived unknown-lab config must not WARN; got: {out!r}"
+    assert "tolerated" in out, out
+
+
+def test_gate_status_unknown_lab_with_guard_enabled_exits_nonzero(capsys):
+    """Control: with the guard on (default), a missing tiers.main.model still WARNs."""
+    from hermes_mpm.cli import _gate_status_handler
+
+    raw = _make_raw_config(orchestrator_model="")
+    rc = _gate_status_handler(raw)
+    out = capsys.readouterr().out
+    assert rc != 0, f"unknown lab with guard on must exit non-zero; got {rc}. output: {out}"
+    assert "WARN" in out, out
 
 
 def test_gate_status_seam_names_listed(capsys):
