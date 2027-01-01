@@ -537,6 +537,7 @@ def handle_transition(args: Dict[str, Any], **_ctx: Any) -> str:
 
         pipeline["current_phase"] = target
         pipeline["phases"][target]["status"] = "active"
+        pipeline["status"] = "active"
         pipeline["updated_at"] = time.time()
 
     return json.dumps(
@@ -570,8 +571,26 @@ def handle_record_evidence(args: Dict[str, Any], **_ctx: Any) -> str:
         if phase not in pipeline["phases"]:
             return json.dumps({"success": False, "error": f"Unknown phase '{phase}'."})
 
-        # Replace existing evidence with same key, or append
         ev_list = pipeline["phases"][phase]["evidence"]
+        for ev in ev_list:
+            if (
+                ev.get("hard_gate")
+                and ev["key"] == evidence["key"]
+                and ev["type"] == evidence["type"]
+            ):
+                return json.dumps(
+                    {
+                        "success": False,
+                        "task_id": task_id,
+                        "phase": phase,
+                        "error": (
+                            "hard-gate evidence is read-only; "
+                            "it can only be produced by the gate itself"
+                        ),
+                    }
+                )
+
+        # Replace existing evidence with same key, or append
         replaced = False
         for i, ev in enumerate(ev_list):
             if ev["key"] == evidence["key"] and ev["type"] == evidence["type"]:
@@ -646,6 +665,11 @@ def handle_verify_gate(args: Dict[str, Any], **_ctx: Any) -> str:
         all_pass = len(evidence) > 0 and len(failed_items) == 0 and len(pending) == 0
 
         if gate_result is not None:
+            # A pass on record does not survive a gate that now fails or is
+            # still running for the current HEAD: reopen the phase so the
+            # stale 'done' cannot be transitioned on, whatever the evidence.
+            if phase_data["status"] == "done" and not gate_result["passed"]:
+                phase_data["status"] = "active"
             if gate_result["outcome"] == "running":
                 # A run is already active for this HEAD — not a failure. The
                 # caller must re-verify later, never start a second run.
@@ -827,6 +851,7 @@ def handle_recover(args: Dict[str, Any], **_ctx: Any) -> str:
         if strategy == "retry":
             pipeline["phases"][current]["status"] = "active"
             pipeline["phases"][current]["evidence"] = []
+            pipeline["status"] = "active"
             msg = f"Retrying phase '{current}'"
         elif strategy == "skip":
             if current != observed_phase:
@@ -870,6 +895,7 @@ def handle_recover(args: Dict[str, Any], **_ctx: Any) -> str:
             if next_p:
                 pipeline["current_phase"] = next_p
                 pipeline["phases"][next_p]["status"] = "active"
+                pipeline["status"] = "active"
             else:
                 pipeline["status"] = "completed"
         else:  # escalate

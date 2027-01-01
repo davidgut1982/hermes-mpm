@@ -21,6 +21,12 @@ head, a transition refuses (and reopens the phase) when HEAD has moved since,
 and a fresh pass replaces the evidence recorded for an older commit. A pipeline
 whose last phase is done or skipped is 'completed' and may be re-initialised.
 
+The gate's evidence entry is read-only: pipeline_record_evidence can neither
+replace nor forge it, and a failed or still-running re-verify reopens the phase
+instead of leaving a stale 'done' behind. A pipeline that resumes work (retry,
+skip or a successful transition) is 'active' again, so a reset of its task_id
+is refused for as long as it is in flight.
+
 All no-mistakes calls are mocked — zero real invocations.
 """
 
@@ -383,6 +389,95 @@ class TestTransitionHeadBinding:
         mock_head.assert_not_called()
 
 
+class TestHardGateEvidenceReadOnly:
+    """B2: the record behind the head binding cannot be overwritten or forged."""
+
+    def test_record_evidence_cannot_replace_hard_gate_entry(self):
+        """Same key/type as the gate entry -> refused; entry and head survive."""
+        _init_code("t-code", "qa")
+        _record_pass("t-code", "aaaa1111")
+
+        out = json.loads(
+            handle_record_evidence(
+                {
+                    "task_id": "t-code",
+                    "phase": "qa",
+                    "type": "test-suite",
+                    "key": "no-mistakes-hard-gate",
+                    "value": "smuggled pass",
+                    "status": "pass",
+                }
+            )
+        )
+
+        assert out["success"] is False
+        assert "hard-gate evidence is read-only" in out["error"]
+        qa = _pipelines["t-code"]["phases"]["qa"]
+        assert len(_gate_evidence(qa)) == 1
+        assert _gate_evidence(qa)[0]["head"] == "aaaa1111"
+        assert all(e["value"] != "smuggled pass" for e in qa["evidence"])
+
+    def test_record_evidence_cannot_forge_hard_gate_flag(self):
+        """A caller-supplied hard_gate flag is dropped; other keys are still accepted."""
+        _init_code("t-code", "qa")
+
+        out = json.loads(
+            handle_record_evidence(
+                {
+                    "task_id": "t-code",
+                    "phase": "qa",
+                    "type": "test",
+                    "key": "unit-tests",
+                    "value": "passed",
+                    "status": "pass",
+                    "hard_gate": True,
+                }
+            )
+        )
+
+        assert out["success"] is True
+        qa = _pipelines["t-code"]["phases"]["qa"]
+        assert _gate_evidence(qa) == []
+        assert qa["evidence"][0]["key"] == "unit-tests"
+
+    @patch("hermes_mpm.pipeline._enforce_hard_gate", return_value=_gate(False))
+    def test_failed_reverify_revokes_done_and_blocks_transition(self, _mock_gate):
+        """A pass on record does not survive a failed re-verify: qa reopens."""
+        _init_code("t-code", "qa")
+        _record_pass("t-code", "aaaa1111")
+
+        out = json.loads(handle_verify_gate({"task_id": "t-code", "phase": "qa"}))
+
+        assert out["passed"] is False
+        qa = _pipelines["t-code"]["phases"]["qa"]
+        assert qa["status"] == "active"
+        assert _gate_evidence(qa)[0]["head"] == "aaaa1111"
+
+        out = json.loads(handle_transition({"task_id": "t-code", "phase": "documentation"}))
+
+        assert out["success"] is False
+        assert "gate not passed" in out["error"]
+        assert _pipelines["t-code"]["current_phase"] == "qa"
+
+    @patch("hermes_mpm.pipeline._enforce_hard_gate")
+    def test_running_reverify_revokes_done_phase(self, mock_gate):
+        """A run still in progress for the current HEAD is no pass either: qa reopens."""
+        _init_code("t-code", "qa")
+        _record_pass("t-code", "aaaa1111")
+        mock_gate.return_value = {
+            "passed": False,
+            "outcome": "running",
+            "run_id": "01RUNNING",
+            "details": "no-mistakes run 01RUNNING still running",
+            "steps": {"review": "running"},
+        }
+
+        out = json.loads(handle_verify_gate({"task_id": "t-code", "phase": "qa"}))
+
+        assert out["in_progress"] is True
+        assert _pipelines["t-code"]["phases"]["qa"]["status"] == "active"
+
+
 class TestInitGuard:
     """B2: pipeline_init must not be able to configure the hard gate away or reset evidence."""
 
@@ -463,6 +558,60 @@ class TestInitGuard:
 
         assert out["success"] is True
         assert _pipelines["t-blocked"]["status"] == "active"
+
+
+class TestResumeClearsBlocked:
+    """B2: a pipeline that resumed work is 'active' again, so its state cannot be reset."""
+
+    def test_retry_clears_blocked_and_blocks_reinit(self):
+        """escalate -> retry: work resumed -> 'active' -> same task_id cannot be reset."""
+        _init_code("t-live", "qa")
+        _pipelines["t-live"]["phases"]["qa"]["evidence"].append({"key": "keep", "status": "pass"})
+
+        handle_recover({"task_id": "t-live", "strategy": "escalate"})
+        assert _pipelines["t-live"]["status"] == "blocked"
+
+        out = json.loads(handle_recover({"task_id": "t-live", "strategy": "retry"}))
+
+        assert out["success"] is True
+        assert _pipelines["t-live"]["status"] == "active"
+        assert _pipelines["t-live"]["phases"]["qa"]["status"] == "active"
+
+        out = json.loads(
+            handle_init(
+                {
+                    "task_id": "t-live",
+                    "description": "reset",
+                    "change_layer": "code",
+                    "repo_path": "/tmp/repo",
+                }
+            )
+        )
+
+        assert out["success"] is False
+        assert "already active at phase 'qa'" in out["error"]
+
+    def test_skip_and_transition_clear_blocked(self):
+        """skip and a successful move resume the pipeline as well."""
+        handle_init({"task_id": "t-cfg", "description": "config", "change_layer": "config"})
+        _at_phase("t-cfg", "code-critic")
+        handle_recover({"task_id": "t-cfg", "strategy": "escalate"})
+        assert _pipelines["t-cfg"]["status"] == "blocked"
+
+        out = json.loads(handle_recover({"task_id": "t-cfg", "strategy": "skip"}))
+
+        assert out["success"] is True
+        assert _pipelines["t-cfg"]["status"] == "active"
+        assert _pipelines["t-cfg"]["current_phase"] == "qa"
+
+        handle_recover({"task_id": "t-cfg", "strategy": "escalate"})
+        assert _pipelines["t-cfg"]["status"] == "blocked"
+        _pipelines["t-cfg"]["phases"]["qa"]["status"] = "done"
+
+        out = json.loads(handle_transition({"task_id": "t-cfg", "phase": "documentation"}))
+
+        assert out["success"] is True
+        assert _pipelines["t-cfg"]["status"] == "active"
 
 
 class TestCompletionStatus:
