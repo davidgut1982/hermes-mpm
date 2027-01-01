@@ -4,7 +4,13 @@ Why: handle_recover(strategy="skip") used to mark the failed phase as skipped an
 advance with no gate check. For a CODE-layer change that is a silent bypass of the
 qa hard gate. Now: skip at `qa` for a code-layer pipeline invokes the gate; if it
 passes the phase is marked *done* (verified), otherwise the call is refused.
-Earlier phases and non-code layers keep the old behaviour (guidance only).
+Earlier phases and non-code layers keep the old behaviour (guidance only). A gate
+run still in progress is reported as in_progress, never as a failure to "fix".
+
+The sibling routes to the same bypass are closed as well: pipeline_transition
+cannot jump over a phase that was neither verified nor explicitly skipped, and
+pipeline_init refuses skip_phases=['qa'] for a code layer and a reset of an
+active run.
 
 The gate runs outside the in-memory lock, so the phase it gated is re-validated
 before anything is applied: a concurrent call that moved or completed the phase
@@ -20,7 +26,13 @@ from unittest.mock import patch
 
 import pytest
 
-from hermes_mpm.pipeline import _pipelines, _pipelines_lock, handle_init, handle_recover
+from hermes_mpm.pipeline import (
+    _pipelines,
+    _pipelines_lock,
+    handle_init,
+    handle_recover,
+    handle_transition,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -75,6 +87,32 @@ class TestRecoverSkipGuard:
         assert out["bypassed"] is False
         assert "Cannot skip 'qa'" in out["error"] and "retry" in out["error"]
         assert out["hard_gate"]["passed"] is False
+        assert not out.get("in_progress")
+        assert _pipelines["t-code"]["current_phase"] == "qa"
+        assert _pipelines["t-code"]["phases"]["qa"]["status"] == "active"
+        assert _pipelines["t-code"]["phases"]["documentation"]["status"] == "pending"
+
+    @patch("hermes_mpm.pipeline._enforce_hard_gate")
+    def test_skip_qa_refused_as_in_progress_while_gate_runs(self, mock_gate):
+        """A run still in progress is not a failure: in_progress=True, no 'fix' advice."""
+        _init_code("t-code", "qa")
+        mock_gate.return_value = {
+            "passed": False,
+            "outcome": "running",
+            "run_id": "01RUNNING",
+            "details": "no-mistakes run 01RUNNING still running — re-verify later",
+            "steps": {"review": "running"},
+        }
+
+        out = json.loads(handle_recover({"task_id": "t-code", "strategy": "skip"}))
+
+        assert out["success"] is False
+        assert out["in_progress"] is True
+        assert out["error"].startswith("HARD GATE IN PROGRESS")
+        assert "01RUNNING still running" in out["error"]
+        assert "fix" not in out["error"] and "retry" not in out["error"]
+        assert out["hard_gate"]["outcome"] == "running"
+        assert out["bypassed"] is False
         assert _pipelines["t-code"]["current_phase"] == "qa"
         assert _pipelines["t-code"]["phases"]["qa"]["status"] == "active"
         assert _pipelines["t-code"]["phases"]["documentation"]["status"] == "pending"
@@ -129,6 +167,7 @@ class TestRecoverSkipGuard:
         assert out["bypassed"] is False
         assert "Cannot skip 'qa'" in out["error"] and "retry" in out["error"]
         assert out["hard_gate"] is None
+        assert not out.get("in_progress")
         mock_gate.assert_called_once()
         assert _pipelines["t-norepo"]["current_phase"] == "qa"
         assert _pipelines["t-norepo"]["phases"]["qa"]["status"] == "active"
@@ -212,3 +251,115 @@ class TestRecoverSkipConcurrency:
         mock_gate.assert_not_called()
         assert _pipelines["t-cfg"]["phases"]["qa"]["status"] == "done"
         assert _pipelines["t-cfg"]["current_phase"] == "qa"
+
+
+class TestTransitionAdjacency:
+    """B2: pipeline_transition must not jump over a phase whose gate was never verified."""
+
+    def test_transition_cannot_jump_over_unverified_qa(self):
+        """code-critic done, qa pending -> documentation is refused; adjacent step works."""
+        _init_code("t-code", "code-critic")
+        _pipelines["t-code"]["phases"]["code-critic"]["status"] = "done"
+
+        out = json.loads(handle_transition({"task_id": "t-code", "phase": "documentation"}))
+
+        assert out["success"] is False
+        assert "Cannot jump over 'qa'" in out["error"] and "status=pending" in out["error"]
+        assert _pipelines["t-code"]["current_phase"] == "code-critic"
+        assert _pipelines["t-code"]["phases"]["qa"]["status"] == "pending"
+        assert _pipelines["t-code"]["phases"]["documentation"]["status"] == "pending"
+
+        out = json.loads(handle_transition({"task_id": "t-code", "phase": "qa"}))
+
+        assert out["success"] is True and out["current_phase"] == "qa"
+        assert _pipelines["t-code"]["phases"]["qa"]["status"] == "active"
+
+    def test_transition_steps_over_phases_skipped_at_init(self):
+        """A phase marked skipped via skip_phases may be stepped over; an unverified one may not."""
+        handle_init(
+            {
+                "task_id": "t-skip",
+                "description": "code change",
+                "change_layer": "code",
+                "repo_path": "/tmp/repo",
+                "skip_phases": ["code-analysis", "implementation"],
+            }
+        )
+        _pipelines["t-skip"]["phases"]["research"]["status"] = "done"
+
+        out = json.loads(handle_transition({"task_id": "t-skip", "phase": "code-critic"}))
+
+        assert out["success"] is True and out["current_phase"] == "code-critic"
+
+        _pipelines["t-skip"]["phases"]["code-critic"]["status"] = "done"
+        out = json.loads(handle_transition({"task_id": "t-skip", "phase": "documentation"}))
+
+        assert out["success"] is False and "Cannot jump over 'qa'" in out["error"]
+        assert _pipelines["t-skip"]["current_phase"] == "code-critic"
+
+
+class TestInitGuard:
+    """B2: pipeline_init must not be able to configure the hard gate away or reset evidence."""
+
+    def test_init_refuses_qa_in_skip_phases_for_code_layer(self):
+        out = json.loads(
+            handle_init(
+                {
+                    "task_id": "t-skipqa",
+                    "description": "code change",
+                    "change_layer": "code",
+                    "repo_path": "/tmp/repo",
+                    "skip_phases": ["qa"],
+                }
+            )
+        )
+
+        assert out["success"] is False
+        assert "skip_phases cannot include qa" in out["error"]
+        assert "t-skipqa" not in _pipelines
+
+    def test_init_allows_qa_in_skip_phases_for_non_code_layer(self):
+        out = json.loads(
+            handle_init(
+                {
+                    "task_id": "t-cfg",
+                    "description": "config",
+                    "change_layer": "config",
+                    "skip_phases": ["qa"],
+                }
+            )
+        )
+
+        assert out["success"] is True
+        assert _pipelines["t-cfg"]["phases"]["qa"]["status"] == "skipped"
+
+    def test_init_refuses_to_reset_active_pipeline(self):
+        _init_code("t-live", "qa")
+        _pipelines["t-live"]["phases"]["qa"]["evidence"].append({"key": "keep", "status": "pass"})
+
+        out = json.loads(
+            handle_init(
+                {
+                    "task_id": "t-live",
+                    "description": "reset",
+                    "change_layer": "code",
+                    "repo_path": "/tmp/repo",
+                }
+            )
+        )
+
+        assert out["success"] is False
+        assert "already active at phase 'qa'" in out["error"]
+        assert "use a new task_id" in out["error"]
+        assert _pipelines["t-live"]["current_phase"] == "qa"
+        kept = _pipelines["t-live"]["phases"]["qa"]["evidence"]
+        assert kept == [{"key": "keep", "status": "pass"}]
+
+    def test_init_allows_reset_of_blocked_pipeline(self):
+        handle_init({"task_id": "t-blocked", "description": "config", "change_layer": "config"})
+        handle_recover({"task_id": "t-blocked", "strategy": "escalate"})
+
+        out = json.loads(handle_init({"task_id": "t-blocked", "description": "again"}))
+
+        assert out["success"] is True
+        assert _pipelines["t-blocked"]["status"] == "active"

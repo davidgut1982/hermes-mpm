@@ -70,8 +70,8 @@ def _phase_index(phase: str) -> int:
 INIT_SCHEMA: Dict[str, Any] = {
     "name": "pipeline_init",
     "description": (
-        "Initialize a new pipeline run for a bug fix or feature. Sets up state tracking "
-        "and resets any prior run for the same task_id."
+        "Initialize a new pipeline run for a bug fix or feature. Sets up state tracking. "
+        "An active pipeline with the same task_id is not reset — use a new task_id."
     ),
     "parameters": {
         "type": "object",
@@ -91,7 +91,8 @@ INIT_SCHEMA: Dict[str, Any] = {
                 "items": {"type": "string"},
                 "description": (
                     "Optional list of phase names to skip "
-                    "(e.g. ['research'] when requirements are clear)."
+                    "(e.g. ['research'] when requirements are clear). 'qa' cannot be "
+                    "skipped for code-layer changes — the no-mistakes hard gate is mandatory."
                 ),
             },
             "change_layer": {
@@ -335,7 +336,31 @@ def handle_init(args: Dict[str, Any], **_ctx: Any) -> str:
             }
         )
 
+    if change_layer == "code" and "qa" in skip_phases:
+        return json.dumps(
+            {
+                "success": False,
+                "task_id": task_id,
+                "error": (
+                    "skip_phases cannot include qa for a CODE-layer change — "
+                    "the no-mistakes hard gate is mandatory"
+                ),
+            }
+        )
+
     with _pipelines_lock:
+        existing = _pipelines.get(task_id)
+        if existing and existing.get("status") == "active":
+            return json.dumps(
+                {
+                    "success": False,
+                    "task_id": task_id,
+                    "error": (
+                        f"pipeline {task_id} is already active at phase "
+                        f"'{existing['current_phase']}'; use a new task_id"
+                    ),
+                }
+            )
         _pipelines[task_id] = {
             "task_id": task_id,
             "description": description,
@@ -415,6 +440,20 @@ def handle_transition(args: Dict[str, Any], **_ctx: Any) -> str:
                     "current_phase": current,
                 }
             )
+
+        for between in PHASES[_phase_index(current) + 1 : _phase_index(target)]:
+            between_status = pipeline["phases"][between]["status"]
+            if between_status != "skipped":
+                return json.dumps(
+                    {
+                        "success": False,
+                        "error": (
+                            f"Cannot jump over '{between}' (status={between_status}) — "
+                            f"verify its gate first."
+                        ),
+                        "current_phase": current,
+                    }
+                )
 
         pipeline["current_phase"] = target
         pipeline["phases"][target]["status"] = "active"
@@ -665,6 +704,22 @@ def handle_recover(args: Dict[str, Any], **_ctx: Any) -> str:
             layer = pipeline.get("change_layer", "") if pipeline else ""
         if pipeline and observed_phase == "qa" and layer == "code":
             gate_result = _enforce_hard_gate(pipeline, task_id)
+            if gate_result is not None and gate_result["outcome"] == "running":
+                return json.dumps(
+                    {
+                        "success": False,
+                        "task_id": task_id,
+                        "strategy": strategy,
+                        "phase": observed_phase,
+                        "in_progress": True,
+                        "error": (
+                            f"HARD GATE IN PROGRESS — {gate_result['details']} "
+                            f"Re-verify later; do not start another run."
+                        ),
+                        "hard_gate": gate_result,
+                        "bypassed": False,
+                    }
+                )
             if gate_result is None or not gate_result["passed"]:
                 return json.dumps(
                     {
@@ -682,6 +737,7 @@ def handle_recover(args: Dict[str, Any], **_ctx: Any) -> str:
                     }
                 )
 
+    gate_field = {"hard_gate": gate_result} if gate_result is not None else {}
     with _pipelines_lock:
         pipeline = _pipelines.get(task_id)
         if not pipeline:
@@ -705,7 +761,7 @@ def handle_recover(args: Dict[str, Any], **_ctx: Any) -> str:
                             f"Phase moved from '{observed_phase}' to '{current}' while the hard "
                             f"gate was running; nothing changed — re-issue"
                         ),
-                        **({"hard_gate": gate_result} if gate_result is not None else {}),
+                        **gate_field,
                         "bypassed": False,
                     }
                 )
@@ -717,7 +773,7 @@ def handle_recover(args: Dict[str, Any], **_ctx: Any) -> str:
                         "strategy": strategy,
                         "phase": current,
                         "message": f"'{current}' already done",
-                        **({"hard_gate": gate_result} if gate_result is not None else {}),
+                        **gate_field,
                     }
                 )
             if gate_result is not None and gate_result["passed"]:
@@ -745,6 +801,6 @@ def handle_recover(args: Dict[str, Any], **_ctx: Any) -> str:
             "strategy": strategy,
             "phase": current,
             "message": msg,
-            **({"hard_gate": gate_result} if gate_result is not None else {}),
+            **gate_field,
         }
     )
