@@ -24,6 +24,7 @@ from pathlib import Path
 
 from . import cli, intent, lore_gate, orchestrator, runs_db, stock
 from . import pipeline as mpm_pipeline
+from .gate.tighten import coerce_tasks
 
 logger = logging.getLogger("hermes_mpm")
 
@@ -308,8 +309,47 @@ def _is_background_dispatch(data: dict) -> bool:
     return data.get("mode") == "background" or data.get("status") == "dispatched"
 
 
+def _dispatch_goals(data: dict, args: dict | None) -> list[str]:
+    """Goals a background delegate_task result refers to, as a list.
+
+    Why: the stock v1.1.1 ``delegate_task`` returns ``{"status": "dispatched",
+    "mode": "background", "delegation_id": ..., "goals": [...]}`` — a LIST keyed
+    ``goals`` (one per task, ``agent/subagents/batch.py``) — while the v0.18
+    shape carried a single ``goal``. Reading only ``goal`` left every v1.1.1
+    background run un-stamped (observed live 2027-01-01: 58 rows, 0 stamped).
+    What: ``data["goal"]`` (non-empty str) -> [it]; ``data["goals"]`` -> the
+    non-empty str items; else the original call's ``args``: each
+    ``tasks[i]["goal"]`` (``tasks`` as a list OR a JSON-array string, the way
+    stock v1.1.1 recovers a string batch) or ``args["goal"]``. Never raises.
+    Test: ``test_post_tool_call_stamps_v11_background_result_with_goals_list``,
+    ``test_post_tool_call_falls_back_to_json_string_tasks_in_args``.
+    """
+    goal = data.get("goal")
+    if isinstance(goal, str) and goal.strip():
+        return [goal]
+    goals = data.get("goals")
+    if isinstance(goals, list):
+        picked = [g for g in goals if isinstance(g, str) and g.strip()]
+        if picked:
+            return picked
+    if isinstance(args, dict):
+        tasks = coerce_tasks(args.get("tasks"))
+        if tasks:
+            picked = [
+                t["goal"]
+                for t in tasks
+                if isinstance(t, dict) and isinstance(t.get("goal"), str) and t["goal"].strip()
+            ]
+            if picked:
+                return picked
+        goal = args.get("goal")
+        if isinstance(goal, str) and goal.strip():
+            return [goal]
+    return []
+
+
 def _make_post_tool_call_handler():
-    """Build the post_tool_call hook → stamp delegation_id onto the async run row.
+    """Build the post_tool_call hook → stamp delegation_id onto the async run rows.
 
     Why: For a direct ``delegate_task(background=True)``, subagent_start creates
     the run row (delegation_id NULL) and then delegate_task returns and fires this
@@ -319,8 +359,9 @@ def _make_post_tool_call_handler():
     goals). Must never raise into the engine — post_tool_call is observational.
     What: Returns handler(**kw); for tool_name == 'delegate_task' it coerces the
     result to a dict and, if it is a background dispatch, calls
-    runs_db.stamp_delegation_id(goal, delegation_id). Sync results / other tools /
-    malformed results are no-ops. Logs+swallows on error.
+    runs_db.stamp_delegation_id(goal, delegation_id) for EVERY goal the dispatch
+    refers to (v1.1.1 ``goals`` list, v0.18 ``goal``, else the call's args).
+    Sync results / other tools / malformed results are no-ops. Logs+swallows on error.
     Test: ``test_post_tool_call_*`` in test_runs_hooks.py.
     """
 
@@ -332,8 +373,10 @@ def _make_post_tool_call_handler():
             if not data or not _is_background_dispatch(data):
                 return  # sync dispatch / not a dispatch → subagent_stop closes it
             delegation_id = data.get("delegation_id")
-            goal = data.get("goal")
-            if delegation_id and goal:
+            if not delegation_id:
+                return
+            args = kw.get("args") if isinstance(kw.get("args"), dict) else None
+            for goal in _dispatch_goals(data, args):
                 runs_db.stamp_delegation_id(str(goal), str(delegation_id))
         except Exception as exc:  # never break the turn — observational hook
             logger.debug("mpm-runs: post_tool_call stamping failed (ignored): %s", exc)
@@ -999,9 +1042,10 @@ def register(ctx) -> None:
     try:
         ctx.register_hook("subagent_start", _make_subagent_start_handler())
         ctx.register_hook("subagent_stop", _make_subagent_stop_handler())
-        # post_tool_call stamps the async delegation_id onto the run row created
-        # by subagent_start (delegation_id NULL at start), so the async-complete
-        # marker can close it by EXACT delegation_id instead of goal text.
+        # post_tool_call stamps the async delegation_id onto the run rows created
+        # by subagent_start (delegation_id NULL at start; one row per dispatched
+        # goal), so the async-complete marker can close them by EXACT
+        # delegation_id instead of goal text.
         ctx.register_hook("post_tool_call", _make_post_tool_call_handler())
         ctx.register_hook("pre_llm_call", _make_async_complete_handler())
         # post_api_request fires once per LLM response (main agent + subagents);
